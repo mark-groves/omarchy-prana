@@ -23,6 +23,7 @@ test("sanitizePlainText neutralizes markup-shaped input and control chars", () =
   assert.equal(safe.includes("<"), false)
   assert.equal(safe.includes(">"), false)
   assert.equal(safe.includes("\n"), false)
+  assert.equal(safe.includes("\t"), false)
   assert.match(safe, /img src=/)
 })
 
@@ -46,6 +47,7 @@ test("parseDoctor parses live-shaped report, filters warn/fail, and neutralizes 
     gpu: { dgpu: { runtime_status: "suspended" } },
     findings: [
       { severity: "ok", category: "dmi", title: "Target laptop detected", detail: "ok" },
+      { severity: "needs_root", category: "esrt", title: "ESRT requires root", detail: "denied" },
       { severity: "warn", category: "gpu", title: "<img src=x>NVIDIA S0ix disabled", detail: "EnableS0ix=0" }
     ]
   })
@@ -54,6 +56,7 @@ test("parseDoctor parses live-shaped report, filters warn/fail, and neutralizes 
   assert.equal(parsed.model.includes("<"), false)
   assert.equal(parsed.bios, "NKCN32WW")
   assert.equal(parsed.batCapacity, 96)
+  assert.equal(parsed.batHealthX10, 938)
   assert.equal(parsed.fan1Rpm, 3300)
   assert.equal(parsed.dgpuStatus, "suspended")
   assert.equal(parsed.findings.length, 1)
@@ -61,8 +64,27 @@ test("parseDoctor parses live-shaped report, filters warn/fail, and neutralizes 
   assert.equal(parsed.findings[0].title.includes(">"), false)
 })
 
-test("parseGpuClients bounds list size and neutralizes markup in comm", () => {
-  const clients = []
+test("parseDoctor caps findings at MAX_FINDINGS and rejects incomplete payloads", () => {
+  const manyFindings = Array.from({ length: 12 }, (_, i) => ({
+    severity: i % 2 === 0 ? "warn" : "fail",
+    category: "gpu",
+    title: `Finding ${i}`,
+    detail: "detail"
+  }))
+  const parsed = Model.parseDoctor(JSON.stringify({
+    summary: { ok: 1, warn: 6, fail: 6, needs_root: 0 },
+    dmi: { product_name: "83DN" },
+    power: {},
+    gpu: {},
+    findings: manyFindings
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.findings.length, Model.MAX_FINDINGS)
+  assert.equal(Model.parseDoctor(JSON.stringify({ summary: {} })), null)
+})
+
+test("parseGpuClients bounds list size, skips malformed rows, and neutralizes markup in comm", () => {
+  const clients = [null, "bad-entry"]
   for (let i = 0; i < 10; i++) {
     clients.push({ pid: 1000 + i, comm: `<a href="x">proc-${i}</a>`, device_paths: ["/dev/nvidia0"] })
   }
@@ -103,11 +125,15 @@ test("parseCtlStatus extracts writability map and allowlisted profile choices", 
   assert.equal(parsed.writable.conservation_mode, true)
   assert.equal(parsed.writable.camera_power, false)
   assert.equal(parsed.anyWritable, true)
+  assert.equal(Model.parseCtlStatus(JSON.stringify({ is_target_model: "yes" })), null)
 })
 
-test("safeJsonParse rejects oversized or malformed JSON", () => {
+test("safeJsonParse rejects oversized, non-object, or malformed JSON", () => {
   assert.equal(Model.safeJsonParse(""), null)
   assert.equal(Model.safeJsonParse("not json"), null)
+  assert.equal(Model.safeJsonParse("[]"), null)
+  assert.equal(Model.safeJsonParse("42"), null)
+  assert.equal(Model.safeJsonParse("null"), null)
   assert.equal(Model.safeJsonParse("x".repeat(Model.MAX_JSON_BYTES + 1)), null)
 })
 
@@ -121,15 +147,59 @@ test("barIconGlyph and isUrgentState classify states cleanly", () => {
   assert.equal(Model.isUrgentState("active", false, 0, false), false)
   assert.equal(Model.isUrgentState("active", true, 0, false), true)
   assert.equal(Model.isUrgentState("suspended", false, 1, false), true)
+  assert.equal(Model.isUrgentState("suspended", false, 0, true), true)
+})
+
+test("clampRefreshSeconds enforces disabled or 10..3600s bounds", () => {
+  assert.equal(Model.clampRefreshSeconds(0), 0)
+  assert.equal(Model.clampRefreshSeconds(-5), 0)
+  assert.equal(Model.clampRefreshSeconds("invalid"), 0)
+  assert.equal(Model.clampRefreshSeconds(3), 10)
+  assert.equal(Model.clampRefreshSeconds("30"), 30)
+  assert.equal(Model.clampRefreshSeconds(99999), 3600)
+})
+
+test("nextKbdLevel cycles within bounds and handles zero max brightness", () => {
+  assert.equal(Model.nextKbdLevel(0, 2), 1)
+  assert.equal(Model.nextKbdLevel(1, 2), 2)
+  assert.equal(Model.nextKbdLevel(2, 2), 0)
+  assert.equal(Model.nextKbdLevel(0, 0), 0)
+  assert.equal(Model.nextKbdLevel(-1, 2), 1)
 })
 
 test("command builders enforce strict allowlists and reject injection", () => {
   assert.deepEqual(Array.from(Model.buildToggleCommand("prana", "conservation", true)), ["prana", "ctl", "conservation", "on", "--json"])
+  assert.deepEqual(Array.from(Model.buildToggleCommand("prana", "fn-lock", false)), ["prana", "ctl", "fn-lock", "off", "--json"])
   assert.equal(Model.buildToggleCommand("prana", "fan-mode", true), null)
   assert.deepEqual(Array.from(Model.buildProfileCommand("prana", "balanced")), ["prana", "ctl", "profile", "balanced", "--json"])
   assert.equal(Model.buildProfileCommand("prana", "turbo;id"), null)
   assert.deepEqual(Array.from(Model.buildKbdCommand("prana", 2, 2)), ["prana", "ctl", "kbd", "2", "--json"])
   assert.equal(Model.buildKbdCommand("prana", 3, 2), null)
+  assert.equal(Model.buildKbdCommand("prana", -1, 2), null)
+  assert.equal(Model.resolveBinary(""), "prana")
   assert.equal(Model.resolveBinary("prana; id"), "prana")
+  assert.equal(Model.resolveBinary("--version"), "prana")
+  assert.equal(Model.resolveBinary("../prana"), "prana")
+  assert.equal(Model.resolveBinary("/usr/local/../bin/prana"), "prana")
   assert.equal(Model.resolveBinary("/home/grovr/.local/bin/prana"), "/home/grovr/.local/bin/prana")
+})
+
+test("previewSnapshot returns well-formed snapshots for every preview mode", () => {
+  for (const mode of ["healthy", "dgpu-battery", "alert", "unknown-fallback"]) {
+    const snap = Model.previewSnapshot(mode)
+    assert.ok(snap.doctor)
+    assert.ok(snap.gpu)
+    assert.equal(typeof snap.doctor.model, "string")
+    assert.equal(Array.isArray(snap.gpu.clients), true)
+  }
+  const dgpuSnap = Model.previewSnapshot("dgpu-battery")
+  assert.equal(
+    Model.isUrgentState(dgpuSnap.gpu.dgpuStatus, dgpuSnap.doctor.discharging, dgpuSnap.doctor.failCount, false),
+    true
+  )
+  const alertSnap = Model.previewSnapshot("alert")
+  assert.equal(
+    Model.barIconGlyph(alertSnap.gpu.dgpuStatus, alertSnap.doctor.failCount, false),
+    Model.ICON_ALERT
+  )
 })

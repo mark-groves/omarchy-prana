@@ -1,8 +1,16 @@
+// Pure JavaScript data model, parsers, UI sanitizers, and strict CLI command
+// builders for the markgroves.prana Omarchy shell bar widget.
+//
+// Kept free of Qt/QML dependencies so every parser, allowlist, and UI-safety
+// invariant can be verified headlessly with `node --test` in CI.
+
 var MAX_JSON_BYTES = 262144
 var MAX_CLIENTS = 6
 var MAX_FINDINGS = 5
 var MAX_CHOICES = 6
+var MAX_KNOBS = 64
 
+// Material Design Nerd Font glyphs (all U+F0000+ code points).
 var ICON_LAPTOP = "\u{F0322}"       // md-laptop
 var ICON_DGPU = "\u{F08AE}"         // md-expansion_card
 var ICON_ALERT = "\u{F0028}"        // md-alert_circle
@@ -26,9 +34,19 @@ var ALLOWED_TOGGLES = {
   "usb-charging": true
 }
 
+function nonNegInt(value) {
+  var parsed = Number(value)
+  if (!isFinite(parsed) || parsed <= 0) return 0
+  return Math.floor(parsed)
+}
+
+function finiteNumberOrNull(value) {
+  return typeof value === "number" && isFinite(value) ? value : null
+}
+
 // Neutralizes markup characters and control bytes before passing dynamic text
-// into any Omarchy-owned component (such as tooltips) whose internal Text
-// format the plugin cannot force to PlainText.
+// into any Omarchy-owned component (such as shared bar tooltips) whose
+// internal Text format the plugin cannot force to Text.PlainText.
 function sanitizePlainText(value, maxLen) {
   var limit = typeof maxLen === "number" && maxLen > 0 ? maxLen : 160
   var raw = value === undefined || value === null ? "" : String(value)
@@ -44,6 +62,7 @@ function sanitizePlainText(value, maxLen) {
   return cleaned
 }
 
+// Bounded JSON object parser for prana CLI stdout.
 function safeJsonParse(raw) {
   var text = raw === undefined || raw === null ? "" : String(raw)
   if (text.length === 0 || text.length > MAX_JSON_BYTES) return null
@@ -51,26 +70,31 @@ function safeJsonParse(raw) {
   if (trimmed.length === 0) return null
   try {
     var parsed = JSON.parse(trimmed)
-    return parsed && typeof parsed === "object" ? parsed : null
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
   } catch (e) {
     return null
   }
 }
 
+// Validates an optional custom `binary` setting; falls back to "prana" from PATH.
 function resolveBinary(settingValue) {
   var candidate = sanitizePlainText(settingValue, 200)
   if (candidate.length === 0) return "prana"
-  // Reject whitespace or shell metacharacters in custom binary paths.
+  // Reject whitespace, shell metacharacters, option-like names, or parent traversal.
   if (/[\s;&|`$"'\\]/.test(candidate)) return "prana"
+  if (candidate.charAt(0) === "-") return "prana"
+  if (/(^|\/)\.\.(\/|$)/.test(candidate)) return "prana"
   return candidate
 }
 
+// Clamps optional background polling interval: 0 = disabled, else 10..3600 seconds.
 function clampRefreshSeconds(value) {
   var parsed = parseInt(String(value === undefined || value === null ? "0" : value), 10)
   if (isNaN(parsed) || parsed <= 0) return 0
   return Math.max(10, Math.min(3600, parsed))
 }
 
+// Parses `prana doctor --json` output into a bounded, sanitized view model.
 function parseDoctor(raw) {
   var data = safeJsonParse(raw)
   if (!data || !data.summary || !data.dmi || !data.power || !data.gpu) return null
@@ -106,22 +130,24 @@ function parseDoctor(raw) {
     bios: bios,
     acOnline: adp.online === true,
     discharging: batStatus === "Discharging",
-    batCapacity: typeof bat.capacity_pct === "number" ? bat.capacity_pct : null,
-    batHealthX10: typeof bat.health_pct_x10 === "number" ? bat.health_pct_x10 : null,
-    batPowerUw: typeof bat.power_now_uw === "number" ? bat.power_now_uw : null,
+    batCapacity: finiteNumberOrNull(bat.capacity_pct),
+    batHealthX10: finiteNumberOrNull(bat.health_pct_x10),
+    batPowerUw: finiteNumberOrNull(bat.power_now_uw),
     batStatus: batStatus,
-    fan1Rpm: typeof fans.fan1_rpm === "number" ? fans.fan1_rpm : null,
-    fan2Rpm: typeof fans.fan2_rpm === "number" ? fans.fan2_rpm : null,
+    fan1Rpm: finiteNumberOrNull(fans.fan1_rpm),
+    fan2Rpm: finiteNumberOrNull(fans.fan2_rpm),
     profile: sanitizePlainText(profile.current || "", 24),
     dgpuStatus: dgpuStatus,
-    okCount: Math.max(0, Number(summary.ok) || 0),
-    warnCount: Math.max(0, Number(summary.warn) || 0),
-    failCount: Math.max(0, Number(summary.fail) || 0),
-    needsRootCount: Math.max(0, Number(summary.needs_root) || 0),
+    okCount: nonNegInt(summary.ok),
+    warnCount: nonNegInt(summary.warn),
+    failCount: nonNegInt(summary.fail),
+    needsRootCount: nonNegInt(summary.needs_root),
     findings: nonOkFindings
   }
 }
 
+// Parses `prana ctl status --json` output, extracting per-knob writability and
+// allowlisted ACPI platform_profile choices.
 function parseCtlStatus(raw) {
   var data = safeJsonParse(raw)
   if (!data || typeof data.is_target_model !== "boolean") return null
@@ -129,7 +155,7 @@ function parseCtlStatus(raw) {
   var writableMap = {}
   var anyWritable = false
   var knobs = Array.isArray(data.knobs) ? data.knobs : []
-  for (var i = 0; i < knobs.length; i++) {
+  for (var i = 0; i < knobs.length && i < MAX_KNOBS; i++) {
     var k = knobs[i]
     if (!k || typeof k.name !== "string") continue
     var name = sanitizePlainText(k.name, 40)
@@ -145,6 +171,8 @@ function parseCtlStatus(raw) {
     if (ALLOWED_PROFILES[choice]) profileChoices.push(choice)
   }
 
+  var rawMaxKbd = finiteNumberOrNull(data.kbd_max_brightness)
+
   return {
     isTargetModel: data.is_target_model === true,
     conservation: data.conservation_mode === true,
@@ -154,47 +182,55 @@ function parseCtlStatus(raw) {
     profile: sanitizePlainText(data.platform_profile || "", 24),
     profileChoices: profileChoices,
     eppSummary: sanitizePlainText(data.epp_summary || "", 32),
-    kbdBrightness: typeof data.kbd_brightness === "number" ? Math.max(0, data.kbd_brightness) : 0,
-    kbdMaxBrightness: typeof data.kbd_max_brightness === "number" ? Math.max(0, data.kbd_max_brightness) : 2,
+    kbdBrightness: nonNegInt(data.kbd_brightness),
+    kbdMaxBrightness: rawMaxKbd !== null ? Math.max(0, Math.floor(rawMaxKbd)) : 2,
     writable: writableMap,
     anyWritable: anyWritable
   }
 }
 
+// Parses `prana gpu clients --json` output into a bounded list of active dGPU clients.
 function parseGpuClients(raw) {
   var data = safeJsonParse(raw)
   if (!data || !Array.isArray(data.clients)) return null
 
   var clients = []
-  var total = data.clients.length
-  for (var i = 0; i < total && clients.length < MAX_CLIENTS; i++) {
+  var validTotal = 0
+  for (var i = 0; i < data.clients.length; i++) {
     var c = data.clients[i]
-    if (!c) continue
-    clients.push({
-      pid: Math.max(0, Number(c.pid) || 0),
-      comm: sanitizePlainText(c.comm || "unknown", 36),
-      deviceCount: Array.isArray(c.device_paths) ? c.device_paths.length : 0
-    })
+    if (!c || typeof c !== "object") continue
+    validTotal += 1
+    if (clients.length < MAX_CLIENTS) {
+      clients.push({
+        pid: nonNegInt(c.pid),
+        comm: sanitizePlainText(c.comm || "unknown", 36),
+        deviceCount: Array.isArray(c.device_paths) ? c.device_paths.length : 0
+      })
+    }
   }
 
   return {
     dgpuStatus: sanitizePlainText(data.dgpu_runtime_status || "unknown", 24),
     clients: clients,
-    totalClients: total,
-    overflowCount: Math.max(0, total - clients.length)
+    totalClients: validTotal,
+    overflowCount: Math.max(0, validTotal - clients.length)
   }
 }
 
+// Chooses the bar glyph by priority: error/failure > active dGPU > idle laptop.
 function barIconGlyph(dgpuStatus, failCount, hasError) {
   if (hasError || failCount > 0) return ICON_ALERT
   if (dgpuStatus === "active") return ICON_DGPU
   return ICON_LAPTOP
 }
 
+// Highlights the bar icon in the theme's urgent color on failures, CLI errors,
+// or when the discrete GPU remains active while discharging on battery.
 function isUrgentState(dgpuStatus, discharging, failCount, hasError) {
   return hasError || failCount > 0 || (dgpuStatus === "active" && discharging === true)
 }
 
+// Strict argv builders for opt-in `prana ctl` mutations (never shell-interpolated).
 function buildToggleCommand(binary, knob, enabled) {
   var bin = resolveBinary(binary)
   if (!ALLOWED_TOGGLES[knob]) return null
@@ -209,18 +245,22 @@ function buildProfileCommand(binary, profile) {
 
 function buildKbdCommand(binary, level, maxLevel) {
   var bin = resolveBinary(binary)
-  var cap = typeof maxLevel === "number" && maxLevel >= 0 && maxLevel <= 10 ? maxLevel : 2
+  var cap = typeof maxLevel === "number" && isFinite(maxLevel) && maxLevel >= 0 && maxLevel <= 10
+    ? Math.floor(maxLevel)
+    : 2
   var next = parseInt(String(level), 10)
   if (isNaN(next) || next < 0 || next > cap) return null
   return [bin, "ctl", "kbd", String(next), "--json"]
 }
 
 function nextKbdLevel(current, maxLevel) {
-  var cap = typeof maxLevel === "number" && maxLevel > 0 ? maxLevel : 2
-  var cur = typeof current === "number" && current >= 0 ? current : 0
+  if (typeof maxLevel === "number" && isFinite(maxLevel) && maxLevel <= 0) return 0
+  var cap = typeof maxLevel === "number" && isFinite(maxLevel) && maxLevel > 0 ? Math.floor(maxLevel) : 2
+  var cur = typeof current === "number" && isFinite(current) && current >= 0 ? Math.floor(current) : 0
   return (cur + 1) % (cap + 1)
 }
 
+// Synthetic snapshots for `omarchy agent look plugin --set previewState=...`.
 function previewSnapshot(mode) {
   if (mode === "dgpu-battery") {
     return {

@@ -1,12 +1,20 @@
 import QtQuick
 import QtQuick.Layouts
-import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
+// Omarchy shell bar widget for `prana` (Lenovo Yoga Pro 9 16IMH9 / 83DN).
+//
+// Data flow:
+//   - Three read-only Quickshell.Io.Process probes (`prana doctor --json`,
+//     `prana ctl status --json`, `prana gpu clients --json`) populate bounded,
+//     sanitized view models parsed in Model.js.
+//   - One serialized `controlProc` executes allowlisted `prana ctl` mutations
+//     only when the corresponding sysfs knob is reported writable.
+//   - Zero idle background polling unless the user opts in via `refreshSeconds`.
 BarWidget {
   id: root
   moduleName: "markgroves.prana"
@@ -21,20 +29,27 @@ BarWidget {
   property var doctorData: null
   property var ctlData: null
   property var gpuData: null
-  property string lastError: ""
-  property string controlError: ""
+  // Store translation keys / exit codes rather than pre-rendered strings so
+  // live Omarchy language switches immediately re-translate error messages.
+  property string errorKey: ""
+  property int controlErrorCode: 0
   property bool doctorGotOutput: false
 
   readonly property string pranaBinary: Model.resolveBinary(setting("binary", ""))
   readonly property int refreshSeconds: Model.clampRefreshSeconds(setting("refreshSeconds", 0))
   readonly property bool isPreview: previewState !== ""
+  readonly property bool sessionLocked: !!(root.bar && root.bar.sessionLocked)
 
   readonly property bool refreshing: doctorProc.running || ctlProc.running || gpuProc.running || controlProc.running
   readonly property string dgpuStatus: gpuData ? gpuData.dgpuStatus : (doctorData ? doctorData.dgpuStatus : "unknown")
   readonly property bool discharging: doctorData ? doctorData.discharging : false
   readonly property int failCount: doctorData ? doctorData.failCount : 0
   readonly property int warnCount: doctorData ? doctorData.warnCount : 0
-  readonly property bool hasError: lastError !== ""
+  readonly property string lastError: errorKey !== "" ? strings.t(errorKey) : ""
+  readonly property string controlError: controlErrorCode !== 0
+    ? strings.t("error.controlFailed").arg(Commons.I18n.formatNumber(controlErrorCode))
+    : ""
+  readonly property bool hasError: errorKey !== ""
   readonly property bool urgentActive: Model.isUrgentState(dgpuStatus, discharging, failCount, hasError)
 
   function close() {
@@ -49,16 +64,16 @@ BarWidget {
     doctorData = snap.doctor
     ctlData = snap.ctl
     gpuData = snap.gpu
-    lastError = ""
-    controlError = ""
+    errorKey = ""
+    controlErrorCode = 0
   }
 
-  function refreshAll() {
+  function refreshAll(preserveControlError) {
     if (previewState !== "") {
       applyPreview()
       return
     }
-    controlError = ""
+    if (!preserveControlError) controlErrorCode = 0
     if (!doctorProc.running) {
       doctorGotOutput = false
       doctorProc.command = [root.pranaBinary, "doctor", "--json"]
@@ -74,9 +89,15 @@ BarWidget {
     }
   }
 
+  // Invoked via BarWidget.broadcast() after a control command so every monitor's
+  // bar instance refreshes while keeping any visible control error intact.
+  function refreshFromSync() {
+    refreshAll(true)
+  }
+
   function runControlCommand(argv) {
     if (isPreview || !argv || controlProc.running) return
-    controlError = ""
+    controlErrorCode = 0
     controlProc.command = argv
     controlProc.running = true
   }
@@ -93,9 +114,9 @@ BarWidget {
     }
     parts.push(doctorData.acOnline ? strings.t("label.acOnline") : strings.t("label.onBattery"))
     if (doctorData.discharging && doctorData.batPowerUw !== null && doctorData.batPowerUw > 0) {
-      parts.push(Commons.I18n.formatNumber(doctorData.batPowerUw / 1000000.0, 1) + " W")
+      parts.push(strings.t("label.powerWatts").arg(Commons.I18n.formatNumber(doctorData.batPowerUw / 1000000.0, 1)))
     } else if (doctorData.batHealthX10 !== null) {
-      parts.push(Commons.I18n.formatNumber(doctorData.batHealthX10 / 10.0, 1) + "%")
+      parts.push(strings.t("label.batteryHealth").arg(Commons.I18n.formatNumber(doctorData.batHealthX10 / 10.0, 1)))
     }
     return parts.join(" · ")
   }
@@ -123,6 +144,8 @@ BarWidget {
     return translated === key ? name : translated
   }
 
+  // Every value passed into Omarchy's shared tooltip popup is neutralized with
+  // Model.sanitizePlainText() to guard against markup-shaped CLI output.
   function buildTooltip() {
     if (hasError) {
       return Model.sanitizePlainText(strings.t("tooltip.error").arg(lastError), 160)
@@ -135,7 +158,7 @@ BarWidget {
       ? (Commons.I18n.formatNumber(doctorData.batCapacity) + "%")
       : "?"
     if (failCount > 0 || warnCount > 0) {
-      var counts = strings.t("label.healthSummary")
+      const counts = strings.t("label.healthSummary")
         .arg(Commons.I18n.formatNumber(doctorData.okCount))
         .arg(Commons.I18n.formatNumber(warnCount))
         .arg(Commons.I18n.formatNumber(failCount))
@@ -152,25 +175,25 @@ BarWidget {
 
   onPreviewStateChanged: {
     if (previewState !== "") applyPreview()
-    else refreshAll()
+    else refreshAll(false)
   }
 
   onPopupOpenChanged: {
-    if (popupOpen) refreshAll()
+    if (popupOpen) refreshAll(false)
   }
 
   Component.onCompleted: {
     if (previewState !== "") applyPreview()
-    else refreshAll()
+    else refreshAll(false)
   }
 
-  // Live refresh only while the popup card is open.
+  // Live refresh only while the popup card is open and the session is unlocked.
   Timer {
     id: openRefreshTimer
     interval: 5000
     repeat: true
-    running: root.popupOpen && !root.isPreview
-    onTriggered: root.refreshAll()
+    running: root.popupOpen && !root.isPreview && !root.sessionLocked
+    onTriggered: root.refreshAll(true)
   }
 
   // Optional background refresh strictly opt-in via `refreshSeconds` setting.
@@ -178,8 +201,8 @@ BarWidget {
     id: bgRefreshTimer
     interval: root.refreshSeconds * 1000
     repeat: true
-    running: root.refreshSeconds > 0 && !root.popupOpen && !root.isPreview
-    onTriggered: root.refreshAll()
+    running: root.refreshSeconds > 0 && !root.popupOpen && !root.isPreview && !root.sessionLocked
+    onTriggered: root.refreshAll(true)
   }
 
   Process {
@@ -192,17 +215,17 @@ BarWidget {
         if (parsed) {
           root.doctorGotOutput = true
           root.doctorData = parsed
-          root.lastError = ""
+          root.errorKey = ""
         } else if (text && text.trim().length > 0) {
           root.doctorGotOutput = true
-          root.lastError = strings.t("error.invalidJson")
+          root.errorKey = "error.invalidJson"
         }
       }
     }
     onExited: function(exitCode) {
       if (root.isPreview) return
       if (!root.doctorGotOutput && exitCode !== 0) {
-        root.lastError = strings.t("error.binaryMissing")
+        root.errorKey = "error.binaryMissing"
       }
     }
   }
@@ -234,12 +257,9 @@ BarWidget {
   Process {
     id: controlProc
     onExited: function(exitCode) {
-      if (exitCode !== 0) {
-        root.controlError = strings.t("error.controlFailed").arg(Commons.I18n.formatNumber(exitCode))
-      } else {
-        root.controlError = ""
-      }
-      root.refreshAll()
+      if (root.isPreview) return
+      root.controlErrorCode = exitCode !== 0 ? exitCode : 0
+      root.broadcast("refreshFromSync")
     }
   }
 
@@ -257,7 +277,7 @@ BarWidget {
     tooltipText: root.buildTooltip()
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
-        root.refreshAll()
+        root.refreshAll(false)
       } else {
         root.popupOpen = !root.popupOpen
       }
@@ -307,9 +327,10 @@ BarWidget {
         Button {
           iconText: Model.ICON_REFRESH
           iconSpinning: root.refreshing
+          foreground: Commons.Color.popups.text
           tooltipText: Model.sanitizePlainText(strings.t("action.refresh"), 80)
           bordered: true
-          onClicked: root.refreshAll()
+          onClicked: root.refreshAll(false)
         }
       }
 
@@ -402,7 +423,7 @@ BarWidget {
         foreground: Commons.Color.popups.text
       }
 
-      // Controls section
+      // Controls section (opt-in writable sysfs knobs via `prana ctl`)
       PanelSectionHeader {
         visible: root.ctlData !== null
         text: strings.t("section.controls")
@@ -420,6 +441,7 @@ BarWidget {
             required property string modelData
             Layout.fillWidth: true
             text: root.profileLabel(modelData)
+            foreground: Commons.Color.popups.text
             fontSize: Style.font.caption
             bordered: true
             selected: root.ctlData !== null && root.ctlData.profile === modelData
@@ -441,6 +463,7 @@ BarWidget {
           Layout.fillWidth: true
           iconText: Model.ICON_CONSERVE
           text: strings.t("control.conservation")
+          foreground: Commons.Color.popups.text
           fontSize: Style.font.caption
           bordered: true
           selected: !!(root.ctlData && root.ctlData.conservation)
@@ -453,6 +476,7 @@ BarWidget {
           Layout.fillWidth: true
           iconText: Model.ICON_CAMERA
           text: strings.t("control.camera")
+          foreground: Commons.Color.popups.text
           fontSize: Style.font.caption
           bordered: true
           selected: !!(root.ctlData && root.ctlData.camera)
@@ -465,6 +489,7 @@ BarWidget {
           Layout.fillWidth: true
           iconText: Model.ICON_FNLOCK
           text: strings.t("control.fnLock")
+          foreground: Commons.Color.popups.text
           fontSize: Style.font.caption
           bordered: true
           selected: !!(root.ctlData && root.ctlData.fnLock)
@@ -477,6 +502,7 @@ BarWidget {
           Layout.fillWidth: true
           iconText: Model.ICON_USB
           text: strings.t("control.usbCharging")
+          foreground: Commons.Color.popups.text
           fontSize: Style.font.caption
           bordered: true
           selected: !!(root.ctlData && root.ctlData.usbCharging)
@@ -495,12 +521,14 @@ BarWidget {
               .arg(Commons.I18n.formatNumber(root.ctlData.kbdBrightness))
               .arg(Commons.I18n.formatNumber(root.ctlData.kbdMaxBrightness))
           : ""
+        foreground: Commons.Color.popups.text
         fontSize: Style.font.caption
         bordered: true
         selected: !!(root.ctlData && root.ctlData.kbdBrightness > 0)
-        enabled: root.isKnobWritable("kbd_backlight") && !controlProc.running
+        enabled: root.isKnobWritable("kbd_backlight") && !!(root.ctlData && root.ctlData.kbdMaxBrightness > 0) && !controlProc.running
         opacity: enabled || selected ? 1.0 : 0.55
         onClicked: {
+          if (!root.ctlData) return
           var next = Model.nextKbdLevel(root.ctlData.kbdBrightness, root.ctlData.kbdMaxBrightness)
           root.runControlCommand(Model.buildKbdCommand(root.pranaBinary, next, root.ctlData.kbdMaxBrightness))
         }
@@ -528,7 +556,7 @@ BarWidget {
         foreground: Commons.Color.popups.text
       }
 
-      // dGPU section
+      // Discrete GPU section
       RowLayout {
         width: parent.width
         spacing: Style.space(8)
@@ -615,7 +643,7 @@ BarWidget {
           delegate: PlainText {
             required property var modelData
             width: parent.width
-            text: (modelData.severity === "fail" ? "[FAIL] " : "[WARN] ") + modelData.title
+            text: strings.t(modelData.severity === "fail" ? "finding.fail" : "finding.warn").arg(modelData.title)
             color: modelData.severity === "fail" ? Commons.Color.urgent : Commons.Color.popups.text
             font.pixelSize: Style.font.caption
             wrapMode: Text.Wrap
