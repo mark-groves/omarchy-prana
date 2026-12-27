@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "markgroves.prana",
+  "name": "Prana",
+  "version": "0.1.0",
+  "author": "Mark Groves",
+  "license": "MIT",
+  "description": "Yoga Pro 9 hardware telemetry, dGPU wake-lock clients, and opt-in sysfs controls via prana",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Prana",
+    "description": "Yoga Pro 9 hardware telemetry, dGPU clients, and sysfs controls",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

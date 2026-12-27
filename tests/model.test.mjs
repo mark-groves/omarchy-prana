@@ -1,0 +1,135 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import vm from "node:vm"
+import { fileURLToPath } from "node:url"
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const modelPath = path.resolve(__dirname, "../Model.js")
+
+function loadModel() {
+  const code = fs.readFileSync(modelPath, "utf8")
+  const sandbox = {}
+  vm.runInNewContext(code, sandbox, { filename: "Model.js" })
+  return sandbox
+}
+
+const Model = loadModel()
+
+test("sanitizePlainText neutralizes markup-shaped input and control chars", () => {
+  const evil = "<img src=\"https://example.invalid/tracker\">\n\t<b>bold</b>"
+  const safe = Model.sanitizePlainText(evil, 120)
+  assert.equal(safe.includes("<"), false)
+  assert.equal(safe.includes(">"), false)
+  assert.equal(safe.includes("\n"), false)
+  assert.match(safe, /img src=/)
+})
+
+test("sanitizePlainText bounds length with ellipsis", () => {
+  const longText = "a".repeat(200)
+  const out = Model.sanitizePlainText(longText, 32)
+  assert.equal(out.length, 32)
+  assert.equal(out.endsWith("\u2026"), true)
+})
+
+test("parseDoctor parses live-shaped report, filters warn/fail, and neutralizes markup", () => {
+  const sample = JSON.stringify({
+    summary: { ok: 12, warn: 1, fail: 0, needs_root: 3 },
+    dmi: { product_family: "<script>Yoga Pro 9</script>", bios_version: "NKCN32WW" },
+    power: {
+      adp0: { online: true },
+      bat0: { capacity_pct: 96, health_pct_x10: 938, power_now_uw: 0, status: "Not charging" },
+      fans: { fan1_rpm: 3300, fan2_rpm: 3100 },
+      platform_profile: { current: "performance" }
+    },
+    gpu: { dgpu: { runtime_status: "suspended" } },
+    findings: [
+      { severity: "ok", category: "dmi", title: "Target laptop detected", detail: "ok" },
+      { severity: "warn", category: "gpu", title: "<img src=x>NVIDIA S0ix disabled", detail: "EnableS0ix=0" }
+    ]
+  })
+  const parsed = Model.parseDoctor(sample)
+  assert.ok(parsed)
+  assert.equal(parsed.model.includes("<"), false)
+  assert.equal(parsed.bios, "NKCN32WW")
+  assert.equal(parsed.batCapacity, 96)
+  assert.equal(parsed.fan1Rpm, 3300)
+  assert.equal(parsed.dgpuStatus, "suspended")
+  assert.equal(parsed.findings.length, 1)
+  assert.equal(parsed.findings[0].title.includes("<"), false)
+  assert.equal(parsed.findings[0].title.includes(">"), false)
+})
+
+test("parseGpuClients bounds list size and neutralizes markup in comm", () => {
+  const clients = []
+  for (let i = 0; i < 10; i++) {
+    clients.push({ pid: 1000 + i, comm: `<a href="x">proc-${i}</a>`, device_paths: ["/dev/nvidia0"] })
+  }
+  const parsed = Model.parseGpuClients(JSON.stringify({
+    dgpu_runtime_status: "active",
+    clients
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.dgpuStatus, "active")
+  assert.equal(parsed.clients.length, Model.MAX_CLIENTS)
+  assert.equal(parsed.totalClients, 10)
+  assert.equal(parsed.overflowCount, 4)
+  assert.equal(parsed.clients[0].comm.includes("<"), false)
+  assert.equal(parsed.clients[0].comm.includes(">"), false)
+})
+
+test("parseCtlStatus extracts writability map and allowlisted profile choices", () => {
+  const parsed = Model.parseCtlStatus(JSON.stringify({
+    is_target_model: true,
+    conservation_mode: true,
+    camera_power: false,
+    fn_lock: true,
+    usb_charging: false,
+    platform_profile: "balanced",
+    profile_choices: ["low-power", "balanced", "performance", "evil;rm"],
+    epp_summary: "balance_performance",
+    kbd_brightness: 1,
+    kbd_max_brightness: 2,
+    knobs: [
+      { name: "conservation_mode", writable: true },
+      { name: "camera_power", writable: false }
+    ]
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.conservation, true)
+  assert.equal(parsed.camera, false)
+  assert.deepEqual(Array.from(parsed.profileChoices), ["low-power", "balanced", "performance"])
+  assert.equal(parsed.writable.conservation_mode, true)
+  assert.equal(parsed.writable.camera_power, false)
+  assert.equal(parsed.anyWritable, true)
+})
+
+test("safeJsonParse rejects oversized or malformed JSON", () => {
+  assert.equal(Model.safeJsonParse(""), null)
+  assert.equal(Model.safeJsonParse("not json"), null)
+  assert.equal(Model.safeJsonParse("x".repeat(Model.MAX_JSON_BYTES + 1)), null)
+})
+
+test("barIconGlyph and isUrgentState classify states cleanly", () => {
+  assert.equal(Model.barIconGlyph("suspended", 0, false), Model.ICON_LAPTOP)
+  assert.equal(Model.barIconGlyph("active", 0, false), Model.ICON_DGPU)
+  assert.equal(Model.barIconGlyph("suspended", 1, false), Model.ICON_ALERT)
+  assert.equal(Model.barIconGlyph("suspended", 0, true), Model.ICON_ALERT)
+
+  assert.equal(Model.isUrgentState("suspended", true, 0, false), false)
+  assert.equal(Model.isUrgentState("active", false, 0, false), false)
+  assert.equal(Model.isUrgentState("active", true, 0, false), true)
+  assert.equal(Model.isUrgentState("suspended", false, 1, false), true)
+})
+
+test("command builders enforce strict allowlists and reject injection", () => {
+  assert.deepEqual(Array.from(Model.buildToggleCommand("prana", "conservation", true)), ["prana", "ctl", "conservation", "on", "--json"])
+  assert.equal(Model.buildToggleCommand("prana", "fan-mode", true), null)
+  assert.deepEqual(Array.from(Model.buildProfileCommand("prana", "balanced")), ["prana", "ctl", "profile", "balanced", "--json"])
+  assert.equal(Model.buildProfileCommand("prana", "turbo;id"), null)
+  assert.deepEqual(Array.from(Model.buildKbdCommand("prana", 2, 2)), ["prana", "ctl", "kbd", "2", "--json"])
+  assert.equal(Model.buildKbdCommand("prana", 3, 2), null)
+  assert.equal(Model.resolveBinary("prana; id"), "prana")
+  assert.equal(Model.resolveBinary("/home/grovr/.local/bin/prana"), "/home/grovr/.local/bin/prana")
+})

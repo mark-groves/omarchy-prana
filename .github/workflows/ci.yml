@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Plugin Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Validate manifest and i18n JSON
+        run: |
+          jq -e '.schemaVersion == 1 and .id == "markgroves.prana" and (.kinds | index("bar-widget") != null) and .entryPoints.barWidget == "BarWidget.qml"' manifest.json >/dev/null
+          jq -e 'type == "object" and (.title | type == "string")' i18n/en.json >/dev/null
+
+      - name: Run Model.js unit and UI safety tests
+        run: node --test tests/model.test.mjs
