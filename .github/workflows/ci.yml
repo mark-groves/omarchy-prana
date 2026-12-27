@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
     name: Plugin Tests
@@ -18,10 +22,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Validate manifest and i18n JSON
+      - name: Check toolchain versions
         run: |
-          jq -e '.schemaVersion == 1 and .id == "markgroves.prana" and (.kinds | index("bar-widget") != null) and .entryPoints.barWidget == "BarWidget.qml"' manifest.json >/dev/null
-          jq -e 'type == "object" and (.title | type == "string")' i18n/en.json >/dev/null
+          node --version
+          jq --version
 
-      - name: Run Model.js unit and UI safety tests
-        run: node --test tests/model.test.mjs
+      - name: Validate JSON files and symlinks
+        run: |
+          set -euo pipefail
+          jq -e . manifest.json >/dev/null
+          for f in i18n/*.json; do
+            jq -e 'type == "object"' "$f" >/dev/null
+          done
+          test -z "$(find . -name .git -prune -o -type l -print -quit)"
+
+      - name: Check Model.js syntax
+        run: node --check Model.js
+
+      - name: Run unit, manifest, i18n, and UI safety tests
+        run: node --test tests/*.test.mjs
