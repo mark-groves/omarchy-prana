@@ -20,11 +20,24 @@ var ICON_CAMERA = "\u{F0100}"       // md-camera
 var ICON_FNLOCK = "\u{F033E}"       // md-lock
 var ICON_USB = "\u{F11F0}"          // md-usb_port
 var ICON_KBD = "\u{F030C}"          // md-keyboard
+var ICON_MUSIC = "\u{F0387}"        // md-music_note
+var ICON_DYNAMIC = "\u{F0EA2}"      // md-equalizer
 
 var ALLOWED_PROFILES = {
   "low-power": true,
   "balanced": true,
   "performance": true
+}
+
+var ALLOWED_PRESETS = {
+  "quiet": true,
+  "balanced": true,
+  "performance": true
+}
+
+var ALLOWED_AUDIO_MODES = {
+  "music": true,
+  "dynamic": true
 }
 
 var ALLOWED_TOGGLES = {
@@ -171,6 +184,16 @@ function parseCtlStatus(raw) {
     if (ALLOWED_PROFILES[choice]) profileChoices.push(choice)
   }
 
+  var presetChoices = []
+  var rawPresets = Array.isArray(data.preset_choices) ? data.preset_choices : []
+  for (var kIdx = 0; kIdx < rawPresets.length && presetChoices.length < MAX_CHOICES; kIdx++) {
+    var preset = sanitizePlainText(rawPresets[kIdx], 24)
+    if (ALLOWED_PRESETS[preset]) presetChoices.push(preset)
+  }
+
+  var rawActivePreset = sanitizePlainText(data.active_preset || "", 24)
+  var activePreset = ALLOWED_PRESETS[rawActivePreset] ? rawActivePreset : ""
+
   var rawMaxKbd = finiteNumberOrNull(data.kbd_max_brightness)
 
   return {
@@ -181,11 +204,39 @@ function parseCtlStatus(raw) {
     usbCharging: data.usb_charging === true,
     profile: sanitizePlainText(data.platform_profile || "", 24),
     profileChoices: profileChoices,
+    activePreset: activePreset,
+    presetChoices: presetChoices,
+    supportsPresets: presetChoices.length > 0,
     eppSummary: sanitizePlainText(data.epp_summary || "", 32),
     kbdBrightness: nonNegInt(data.kbd_brightness),
     kbdMaxBrightness: rawMaxKbd !== null ? Math.max(0, Math.floor(rawMaxKbd)) : 2,
     writable: writableMap,
     anyWritable: anyWritable
+  }
+}
+
+// Parses `prana audio status --json` output into a bounded speaker tuning view model.
+function parseAudioStatus(raw) {
+  var data = safeJsonParse(raw)
+  if (!data || !Array.isArray(data.available_modes)) return null
+
+  var availableModes = []
+  for (var i = 0; i < data.available_modes.length && availableModes.length < MAX_CHOICES; i++) {
+    var mode = sanitizePlainText(data.available_modes[i], 24)
+    if (ALLOWED_AUDIO_MODES[mode] && availableModes.indexOf(mode) === -1) {
+      availableModes.push(mode)
+    }
+  }
+
+  var rawActive = sanitizePlainText(data.active_mode || "", 24)
+  var activeMode = ALLOWED_AUDIO_MODES[rawActive] || rawActive === "mixed" ? rawActive : ""
+
+  return {
+    activeMode: activeMode,
+    availableModes: availableModes,
+    noSuspendInstalled: data.no_suspend_installed === true,
+    quadAmpReady: data.quad_amp_ready === true,
+    ready: data.ready === true && availableModes.length > 0
   }
 }
 
@@ -243,6 +294,18 @@ function buildProfileCommand(binary, profile) {
   return [bin, "ctl", "profile", profile, "--json"]
 }
 
+function buildPresetCommand(binary, preset) {
+  var bin = resolveBinary(binary)
+  if (!ALLOWED_PRESETS[preset]) return null
+  return [bin, "ctl", "preset", preset, "--json"]
+}
+
+function buildAudioModeCommand(binary, mode) {
+  var bin = resolveBinary(binary)
+  if (!ALLOWED_AUDIO_MODES[mode]) return null
+  return [bin, "audio", "set", mode, "--json"]
+}
+
 function buildKbdCommand(binary, level, maxLevel) {
   var bin = resolveBinary(binary)
   var cap = typeof maxLevel === "number" && isFinite(maxLevel) && maxLevel >= 0 && maxLevel <= 10
@@ -294,11 +357,21 @@ function previewSnapshot(mode) {
         usbCharging: true,
         profile: "balanced",
         profileChoices: ["low-power", "balanced", "performance"],
+        activePreset: "balanced",
+        presetChoices: ["quiet", "balanced", "performance"],
+        supportsPresets: true,
         eppSummary: "balance_performance",
         kbdBrightness: 1,
         kbdMaxBrightness: 2,
-        writable: { conservation_mode: true, camera_power: true, fn_lock: true, usb_charging: true, platform_profile: true, kbd_backlight: true },
+        writable: { conservation_mode: true, camera_power: true, fn_lock: true, usb_charging: true, platform_profile: true, cpu_epp: true, kbd_backlight: true },
         anyWritable: true
+      },
+      audio: {
+        activeMode: "dynamic",
+        availableModes: ["music", "dynamic"],
+        noSuspendInstalled: true,
+        quadAmpReady: true,
+        ready: true
       },
       gpu: {
         dgpuStatus: "active",
@@ -335,6 +408,7 @@ function previewSnapshot(mode) {
         ]
       },
       ctl: null,
+      audio: null,
       gpu: { dgpuStatus: "suspended", clients: [], totalClients: 0, overflowCount: 0 }
     }
   }
@@ -368,11 +442,21 @@ function previewSnapshot(mode) {
       usbCharging: true,
       profile: "performance",
       profileChoices: ["low-power", "balanced", "performance"],
+      activePreset: "performance",
+      presetChoices: ["quiet", "balanced", "performance"],
+      supportsPresets: true,
       eppSummary: "performance",
       kbdBrightness: 0,
       kbdMaxBrightness: 2,
       writable: {},
       anyWritable: false
+    },
+    audio: {
+      activeMode: "music",
+      availableModes: ["music", "dynamic"],
+      noSuspendInstalled: true,
+      quadAmpReady: true,
+      ready: true
     },
     gpu: { dgpuStatus: "suspended", clients: [], totalClients: 0, overflowCount: 0 }
   }

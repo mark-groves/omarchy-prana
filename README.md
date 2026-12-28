@@ -22,7 +22,8 @@ Omarchy shell bar widget (`markgroves.prana`) for [prana](https://github.com/mar
 ## Popup Card
 
 - **Hardware:** Model/BIOS header, battery charge + AC/Battery state + discharge watts (or battery health % on AC), dual fan RPMs, active ACPI `platform_profile` + CPU EPP summary, and `prana doctor` health counts.
-- **Controls (opt-in):** Buttons for ACPI power profile (`low-power` / `balanced` / `performance`), battery conservation mode, camera killswitch, Fn-Lock, always-on USB power, and keyboard backlight brightness. Controls stay cleanly read-only until you install `prana`'s minimal udev rules (`prana ctl udev-rules` — see [prana's udev guide](https://github.com/mark-groves/prana/blob/main/docs/udev-rules.md)).
+- **Controls (opt-in):** Unified power presets (**Quiet** / **Balanced** / **Perf**, updating both `platform_profile` and CPU EPP via `prana ctl preset`), battery conservation mode, camera killswitch, Fn-Lock, always-on USB power, and keyboard backlight brightness. Controls stay cleanly read-only until you install `prana`'s minimal udev rules (`prana ctl udev-rules` — see [prana's udev guide](https://github.com/mark-groves/prana/blob/main/docs/udev-rules.md)).
+- **Speakers:** One-click Lenovo Dolby PipeWire tuning toggle (**Music** / **Dynamic**) powered by `prana audio status` / `prana audio set` (shown automatically when Dolby profiles are installed).
 - **Discrete GPU:** Current PCI runtime PM state (`suspended (D3cold)` / `active` / `active on battery`) and up to 6 processes currently holding NVIDIA/dGPU device nodes (with overflow count).
 - **Diagnostics:** Non-OK (`warn` / `fail`) findings from `prana doctor` (shown only when present).
 
@@ -93,7 +94,7 @@ omarchy bar set markgroves.prana binary "$HOME/.local/bin/prana"
     └── plugin.test.mjs   # Manifest contract, symlink, i18n coverage, and QML safety checks
 ```
 
-**Data flow:** `BarWidget.qml` spawns three read-only `Quickshell.Io.Process` probes (`prana doctor --json`, `prana ctl status --json`, `prana gpu clients --json`) using direct argv arrays (no shell). Pure functions in `Model.js` validate, bound, and sanitize the JSON before updating reactive QML properties. Control clicks dispatch a single serialized `controlProc` built from strict allowlists (`ALLOWED_PROFILES`, `ALLOWED_TOGGLES`, bounded `kbd` level) and broadcast a refresh across all monitor bar instances on completion.
+**Data flow:** `BarWidget.qml` spawns four read-only `Quickshell.Io.Process` probes (`prana doctor --json`, `prana ctl status --json`, `prana audio status --json`, `prana gpu clients --json`) using direct argv arrays (no shell). Pure functions in `Model.js` validate, bound, and sanitize the JSON before updating reactive QML properties. Control clicks dispatch a single serialized `controlProc` built from strict allowlists (`ALLOWED_PRESETS`, `ALLOWED_PROFILES`, `ALLOWED_TOGGLES`, `ALLOWED_AUDIO_MODES`, bounded `kbd` level) and broadcast a refresh across all monitor bar instances on completion.
 
 ## Development & Tests
 

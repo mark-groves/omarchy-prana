@@ -9,11 +9,12 @@ import "Model.js" as Model
 // Omarchy shell bar widget for `prana` (Lenovo Yoga Pro 9 16IMH9 / 83DN).
 //
 // Data flow:
-//   - Three read-only Quickshell.Io.Process probes (`prana doctor --json`,
-//     `prana ctl status --json`, `prana gpu clients --json`) populate bounded,
-//     sanitized view models parsed in Model.js.
-//   - One serialized `controlProc` executes allowlisted `prana ctl` mutations
-//     only when the corresponding sysfs knob is reported writable.
+//   - Four read-only Quickshell.Io.Process probes (`prana doctor --json`,
+//     `prana ctl status --json`, `prana audio status --json`,
+//     `prana gpu clients --json`) populate bounded, sanitized view models parsed
+//     in Model.js.
+//   - One serialized `controlProc` executes allowlisted `prana ctl` and
+//     `prana audio set` mutations.
 //   - Zero idle background polling unless the user opts in via `refreshSeconds`.
 BarWidget {
   id: root
@@ -28,6 +29,7 @@ BarWidget {
 
   property var doctorData: null
   property var ctlData: null
+  property var audioData: null
   property var gpuData: null
   // Store translation keys / exit codes rather than pre-rendered strings so
   // live Omarchy language switches immediately re-translate error messages.
@@ -40,7 +42,7 @@ BarWidget {
   readonly property bool isPreview: previewState !== ""
   readonly property bool sessionLocked: !!(root.bar && root.bar.sessionLocked)
 
-  readonly property bool refreshing: doctorProc.running || ctlProc.running || gpuProc.running || controlProc.running
+  readonly property bool refreshing: doctorProc.running || ctlProc.running || audioProc.running || gpuProc.running || controlProc.running
   readonly property string dgpuStatus: gpuData ? gpuData.dgpuStatus : (doctorData ? doctorData.dgpuStatus : "unknown")
   readonly property bool discharging: doctorData ? doctorData.discharging : false
   readonly property int failCount: doctorData ? doctorData.failCount : 0
@@ -59,10 +61,12 @@ BarWidget {
   function applyPreview() {
     doctorProc.running = false
     ctlProc.running = false
+    audioProc.running = false
     gpuProc.running = false
     var snap = Model.previewSnapshot(previewState)
     doctorData = snap.doctor
     ctlData = snap.ctl
+    audioData = snap.audio || null
     gpuData = snap.gpu
     errorKey = ""
     controlErrorCode = 0
@@ -82,6 +86,10 @@ BarWidget {
     if (!ctlProc.running) {
       ctlProc.command = [root.pranaBinary, "ctl", "status", "--json"]
       ctlProc.running = true
+    }
+    if (!audioProc.running) {
+      audioProc.command = [root.pranaBinary, "audio", "status", "--json"]
+      audioProc.running = true
     }
     if (!gpuProc.running) {
       gpuProc.command = [root.pranaBinary, "gpu", "clients", "--json"]
@@ -138,10 +146,21 @@ BarWidget {
     return strings.t("label.dgpuUnknown")
   }
 
-  function profileLabel(name) {
-    var key = "profile." + name
+  function presetLabel(name) {
+    var mapped = name === "low-power" ? "quiet" : name
+    var key = "preset." + mapped
     var translated = strings.t(key)
     return translated === key ? name : translated
+  }
+
+  function audioModeLabel(name) {
+    var key = "audio." + name
+    var translated = strings.t(key)
+    return translated === key ? name : translated
+  }
+
+  function audioModeIcon(name) {
+    return name === "dynamic" ? Model.ICON_DYNAMIC : Model.ICON_MUSIC
   }
 
   // Every value passed into Omarchy's shared tooltip popup is neutralized with
@@ -238,6 +257,18 @@ BarWidget {
         if (root.isPreview) return
         var parsed = Model.parseCtlStatus(text)
         if (parsed) root.ctlData = parsed
+      }
+    }
+  }
+
+  Process {
+    id: audioProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.isPreview) return
+        var parsed = Model.parseAudioStatus(text)
+        if (parsed) root.audioData = parsed
       }
     }
   }
@@ -431,23 +462,39 @@ BarWidget {
       }
 
       RowLayout {
-        visible: root.ctlData !== null && root.ctlData.profileChoices.length > 0
+        visible: root.ctlData !== null && (root.ctlData.supportsPresets || root.ctlData.profileChoices.length > 0)
         width: parent.width
         spacing: Style.space(6)
 
         Repeater {
-          model: root.ctlData ? root.ctlData.profileChoices : []
+          model: root.ctlData
+            ? (root.ctlData.supportsPresets ? root.ctlData.presetChoices : root.ctlData.profileChoices)
+            : []
           delegate: Button {
             required property string modelData
             Layout.fillWidth: true
-            text: root.profileLabel(modelData)
+            text: root.presetLabel(modelData)
             foreground: Commons.Color.popups.text
             fontSize: Style.font.caption
             bordered: true
-            selected: root.ctlData !== null && root.ctlData.profile === modelData
-            enabled: root.isKnobWritable("platform_profile") && !controlProc.running
+            selected: root.ctlData !== null && (
+              root.ctlData.supportsPresets
+                ? root.ctlData.activePreset === modelData
+                : root.ctlData.profile === modelData
+            )
+            enabled: (
+              root.ctlData !== null && root.ctlData.supportsPresets
+                ? (root.isKnobWritable("platform_profile") && root.isKnobWritable("cpu_epp"))
+                : root.isKnobWritable("platform_profile")
+            ) && !controlProc.running
             opacity: enabled || selected ? 1.0 : 0.55
-            onClicked: root.runControlCommand(Model.buildProfileCommand(root.pranaBinary, modelData))
+            onClicked: {
+              if (!root.ctlData) return
+              var cmd = root.ctlData.supportsPresets
+                ? Model.buildPresetCommand(root.pranaBinary, modelData)
+                : Model.buildProfileCommand(root.pranaBinary, modelData)
+              root.runControlCommand(cmd)
+            }
           }
         }
       }
@@ -550,6 +597,44 @@ BarWidget {
         color: Commons.Color.urgent
         font.pixelSize: Style.font.caption
         wrapMode: Text.Wrap
+      }
+
+      PanelSeparator {
+        visible: !!(root.audioData && root.audioData.ready)
+        foreground: Commons.Color.popups.text
+      }
+
+      // Speaker Dolby tuning section (`prana audio set music|dynamic`)
+      PanelSectionHeader {
+        visible: !!(root.audioData && root.audioData.ready)
+        text: strings.t("section.speakers")
+        foreground: Commons.Color.popups.text
+      }
+
+      RowLayout {
+        visible: !!(root.audioData && root.audioData.ready)
+        width: parent.width
+        spacing: Style.space(6)
+
+        Repeater {
+          model: root.audioData ? root.audioData.availableModes : []
+          delegate: Button {
+            required property string modelData
+            Layout.fillWidth: true
+            iconText: root.audioModeIcon(modelData)
+            text: root.audioModeLabel(modelData)
+            foreground: Commons.Color.popups.text
+            fontSize: Style.font.caption
+            bordered: true
+            selected: !!(root.audioData && root.audioData.activeMode === modelData)
+            enabled: !controlProc.running
+            opacity: enabled || selected ? 1.0 : 0.55
+            onClicked: {
+              if (root.audioData && root.audioData.activeMode === modelData) return
+              root.runControlCommand(Model.buildAudioModeCommand(root.pranaBinary, modelData))
+            }
+          }
+        }
       }
 
       PanelSeparator {
