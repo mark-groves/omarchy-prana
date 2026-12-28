@@ -58,13 +58,13 @@ BarWidget {
   readonly property string lastError: errorKey !== "" ? strings.t(errorKey) : ""
   readonly property string controlError: {
     if (controlErrorCode === 0) return ""
-    if (controlErrorTag !== "" || controlErrorMessage !== "") {
-      var codeText = controlErrorTag !== ""
-        ? controlErrorTag
-        : Commons.I18n.formatNumber(controlErrorCode)
+    var codeText = controlErrorTag !== ""
+      ? controlErrorTag
+      : Commons.I18n.formatNumber(controlErrorCode)
+    if (controlErrorMessage !== "") {
       return strings.t("error.controlFailedDetail").arg(codeText).arg(controlErrorMessage)
     }
-    return strings.t("error.controlFailed").arg(Commons.I18n.formatNumber(controlErrorCode))
+    return strings.t("error.controlFailed").arg(codeText)
   }
   readonly property bool hasError: errorKey !== ""
   readonly property bool urgentActive: Model.isUrgentState(dgpuStatus, discharging, failCount, hasError)
@@ -339,16 +339,21 @@ BarWidget {
           if (parsed.gpu.totalClients === 0) {
             root.gpuData = parsed.gpu
           } else {
-            var existingClients = root.gpuData && Array.isArray(root.gpuData.clients)
+            var prevClients = root.gpuData && Array.isArray(root.gpuData.clients)
               ? root.gpuData.clients
               : []
+            var existingClients = prevClients.length > parsed.gpu.totalClients
+              ? prevClients.slice(0, parsed.gpu.totalClients)
+              : prevClients
             root.gpuData = {
               dgpuStatus: parsed.gpu.dgpuStatus,
               powerControl: parsed.gpu.powerControl,
               unreadablePids: parsed.gpu.unreadablePids,
               clients: existingClients,
               totalClients: parsed.gpu.totalClients,
-              overflowCount: Math.max(0, parsed.gpu.totalClients - existingClients.length)
+              overflowCount: existingClients.length > 0
+                ? Math.max(0, parsed.gpu.totalClients - existingClients.length)
+                : 0
             }
             if (root.popupOpen) root.refreshGpuClientsOnly()
           }
@@ -429,7 +434,13 @@ BarWidget {
       onStreamFinished: {
         if (root.isPreview) return
         var parsed = Model.parseGpuClients(text)
-        if (parsed) root.gpuData = parsed
+        if (parsed) {
+          if (root.gpuData) {
+            parsed.powerControl = root.gpuData.powerControl || ""
+            parsed.unreadablePids = root.gpuData.unreadablePids || 0
+          }
+          root.gpuData = parsed
+        }
       }
     }
   }

@@ -297,7 +297,8 @@ function parseStatus(raw) {
     var canonicalKey = STATUS_WRITABLE_KEY_MAP[shortKey]
     var canWrite = ctlWritableRaw[shortKey] === true
     writableMap[canonicalKey] = canWrite
-    if (canWrite) anyWritable = true
+    // Exclude charge_type from anyWritable since the popup has no charge_type control button.
+    if (canWrite && canonicalKey !== "charge_type") anyWritable = true
   }
 
   var issues = []
@@ -388,6 +389,7 @@ function parseStatus(raw) {
     audio: {
       activeMode: audioActive,
       availableModes: audioModes,
+      restartFree: data.audio_restart_free === true,
       noSuspendInstalled: data.audio_restart_free === true,
       quadAmpReady: data.audio_quad_amp_ready === true,
       ready: data.audio_ready === true && audioModes.length > 0

@@ -344,3 +344,32 @@ test("thermal row stays visible when only effective PL1 telemetry is available",
   assert.match(barWidget, /function hasThermalsTelemetry\(\)[\s\S]*?doctorData\.effectivePl1Uw > 0/)
   assert.equal((barWidget.match(/visible:\s*root\.hasThermalsTelemetry\(\)/g) || []).length, 2)
 })
+
+test("parseStatus excludes charge_type from anyWritable and BarWidget guards empty overflowCount", () => {
+  const Model = loadModel()
+  const parsed = Model.parseStatus(JSON.stringify({
+    schema_version: 2,
+    ok: true,
+    model: "LENOVO 83DN",
+    ctl_writable: {
+      conservation: false,
+      camera: false,
+      fn_lock: false,
+      usb_charging: false,
+      profile: false,
+      epp: false,
+      kbd: false,
+      charge_type: true
+    },
+    ctl_values: {},
+    summary: { ok: 1, warn: 0, fail: 0, needs_root: 0 },
+    issues: []
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.ctl.writable.charge_type, true)
+  assert.equal(parsed.ctl.anyWritable, false)
+
+  const barWidget = fs.readFileSync(path.join(repoRoot, "BarWidget.qml"), "utf8")
+  assert.match(barWidget, /existingClients\.length > 0\s*\?\s*Math\.max\(0,\s*parsed\.gpu\.totalClients - existingClients\.length\)\s*:\s*0/)
+  assert.match(barWidget, /if \(controlErrorMessage !== ""\)/)
+})
