@@ -180,3 +180,143 @@ test("QML enforces PlainText rendering, sanitized tooltips, and no shell executi
   assert.equal(/\bbar\.run\s*\(/.test(barWidget), false, "do not shell-exec via bar.run()")
   assert.equal(/["'](?:ba)?sh["']\s*,\s*["']-c["']/.test(barWidget), false, "do not invoke shell -c")
 })
+
+test("parseStatus parses schema v2 payload, normalizes writable keys, and sanitizes markup", () => {
+  const Model = loadModel()
+  const rawIssues = Array.from({ length: 8 }, (_, i) => ({
+    id: `ISSUE_${i}`,
+    severity: i === 0 ? "fail" : "warn",
+    category: "thermal",
+    title: `<script>Issue ${i}</script>`,
+    detail: "detail\nline",
+    hint: "hint"
+  }))
+  const parsed = Model.parseStatus(JSON.stringify({
+    schema_version: 2,
+    ok: true,
+    root: "/",
+    model: "<img src=x>Yoga Pro 9 16IMH9",
+    ac_online: false,
+    battery_pct: 68,
+    battery_status: "Discharging",
+    battery_power_uw: 19200000,
+    battery_health_pct_x10: 941,
+    charge_type: "Fast",
+    conservation_mode: true,
+    pkg_temp_mc: 82500,
+    effective_pl1_uw: 15000000,
+    thermald_clamp: true,
+    fan1_rpm: 3400,
+    fan2_rpm: 3300,
+    platform_profile: "balanced",
+    cpu_epp: "balance_performance",
+    active_preset: "balanced",
+    ppd_profile: "performance",
+    ppd_drift: true,
+    dgpu_status: "active",
+    dgpu_power_control: "auto",
+    dgpu_client_count: 2,
+    dgpu_unreadable_pids: 42,
+    audio_mode: "music",
+    audio_available_modes: ["music", "dynamic", "evil"],
+    audio_quad_amp_ready: true,
+    audio_restart_free: true,
+    audio_ready: true,
+    ctl_writable: {
+      conservation: true,
+      camera: false,
+      fn_lock: true,
+      usb_charging: false,
+      profile: true,
+      epp: true,
+      kbd: true,
+      charge_type: false
+    },
+    ctl_values: {
+      camera: false,
+      fn_lock: true,
+      usb_charging: true,
+      kbd_level: 1,
+      kbd_max: 2
+    },
+    summary: { ok: 12, warn: 2, fail: 1, needs_root: 3 },
+    issues: rawIssues
+  }))
+
+  assert.ok(parsed)
+  assert.equal(parsed.schemaVersion, 2)
+  assert.equal(parsed.doctor.model.includes("<"), false)
+  assert.equal(parsed.doctor.discharging, true)
+  assert.equal(parsed.doctor.chargeType, "Fast")
+  assert.equal(parsed.doctor.pkgTempMc, 82500)
+  assert.equal(parsed.doctor.effectivePl1Uw, 15000000)
+  assert.equal(parsed.doctor.thermaldClamp, true)
+  assert.equal(parsed.doctor.ppdProfile, "performance")
+  assert.equal(parsed.doctor.ppdDrift, true)
+  assert.equal(parsed.doctor.findings.length, Model.MAX_FINDINGS)
+  assert.equal(parsed.doctor.findings[0].id, "ISSUE_0")
+  assert.equal(parsed.doctor.findings[0].title.includes("<"), false)
+  assert.equal(parsed.ctl.writable.conservation_mode, true)
+  assert.equal(parsed.ctl.writable.camera_power, false)
+  assert.equal(parsed.ctl.writable.platform_profile, true)
+  assert.equal(parsed.ctl.writable.cpu_epp, true)
+  assert.equal(parsed.ctl.writable.kbd_backlight, true)
+  assert.equal(parsed.ctl.writable.charge_type, false)
+  assert.equal(parsed.ctl.anyWritable, true)
+  assert.equal(parsed.ctl.fnLock, true)
+  assert.equal(parsed.ctl.kbdBrightness, 1)
+  assert.deepEqual(Array.from(parsed.audio.availableModes), ["music", "dynamic"])
+  assert.equal(parsed.audio.noSuspendInstalled, true)
+  assert.equal(parsed.gpu.totalClients, 2)
+  assert.equal(parsed.gpu.unreadablePids, 42)
+  assert.equal(Model.parseStatus(JSON.stringify({ schema_version: 1, summary: {} })), null)
+  assert.equal(Model.parseStatus(JSON.stringify({ schema_version: 2 })), null)
+})
+
+test("parseControlError extracts structured v2 error JSON and rejects non-errors", () => {
+  const Model = loadModel()
+  const parsed = Model.parseControlError(JSON.stringify({
+    schema_version: 2,
+    ok: false,
+    command: "ctl preset",
+    error: {
+      code: "STATE_CONFLICT",
+      message: "<b>Previous value mismatch</b>\nexpected=quiet",
+      detail: "actual=performance"
+    }
+  }), 4)
+  assert.ok(parsed)
+  assert.equal(parsed.code, "STATE_CONFLICT")
+  assert.equal(parsed.message.includes("<"), false)
+  assert.equal(parsed.message.includes("\n"), false)
+  assert.equal(parsed.exitCode, 4)
+
+  assert.equal(Model.parseControlError(JSON.stringify({ schema_version: 2, ok: true }), 0), null)
+  assert.equal(Model.parseControlError("plain text error", 1), null)
+})
+
+test("buildIpcStateJson emits bounded sanitized JSON snapshot", () => {
+  const Model = loadModel()
+  const snap = Model.previewSnapshot("dgpu-battery")
+  const raw = Model.buildIpcStateJson(snap.doctor, snap.ctl, snap.audio, snap.gpu, false, false)
+  const parsed = JSON.parse(raw)
+  assert.equal(parsed.schema_version, 2)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.legacy_fallback, false)
+  assert.equal(parsed.thermald_clamp, true)
+  assert.equal(parsed.ppd_drift, true)
+  assert.equal(parsed.charge_type, "Fast")
+  assert.equal(parsed.dgpu_client_count, 2)
+})
+
+test("BarWidget uses atomic status probe with exit-2 fallback and clean ShellIpc", () => {
+  const barWidget = fs.readFileSync(path.join(repoRoot, "BarWidget.qml"), "utf8")
+  assert.match(barWidget, /\[root\.pranaBinary,\s*"status",\s*"--json"\]/)
+  assert.match(barWidget, /exitCode === 2/)
+  assert.match(barWidget, /root\.refreshLegacy\(\)/)
+  assert.match(barWidget, /Model\.parseControlError\(/)
+  assert.match(barWidget, /ShellIpc\s*\{[\s\S]*?target:\s*"markgroves\.prana"/)
+  const ipcBlock = barWidget.match(/ShellIpc\s*\{([\s\S]*?)\n  \}/)
+  assert.ok(ipcBlock)
+  assert.equal(/\bproperty\b/.test(ipcBlock[1]), false, "ShellIpc must not declare custom properties")
+})
