@@ -114,9 +114,12 @@ test("i18n catalogs are valid and match every key used by BarWidget.qml", () => 
   for (const match of qml.matchAll(/"((?:finding|error)\.[A-Za-z0-9_.-]+)"/g)) {
     referencedKeys.add(match[1])
   }
-  // Dynamic profile labels: "profile." + name for each allowlisted profile.
-  for (const profile of Object.keys(Model.ALLOWED_PROFILES)) {
-    referencedKeys.add(`profile.${profile}`)
+  // Dynamic preset and audio mode labels from Model allowlists.
+  for (const preset of Object.keys(Model.ALLOWED_PRESETS)) {
+    referencedKeys.add(`preset.${preset}`)
+  }
+  for (const mode of Object.keys(Model.ALLOWED_AUDIO_MODES)) {
+    referencedKeys.add(`audio.${mode}`)
   }
 
   for (const key of referencedKeys) {

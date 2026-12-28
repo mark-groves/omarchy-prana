@@ -101,7 +101,7 @@ test("parseGpuClients bounds list size, skips malformed rows, and neutralizes ma
   assert.equal(parsed.clients[0].comm.includes(">"), false)
 })
 
-test("parseCtlStatus extracts writability map and allowlisted profile choices", () => {
+test("parseCtlStatus extracts writability map, presets, and allowlisted profile choices", () => {
   const parsed = Model.parseCtlStatus(JSON.stringify({
     is_target_model: true,
     conservation_mode: true,
@@ -110,6 +110,8 @@ test("parseCtlStatus extracts writability map and allowlisted profile choices", 
     usb_charging: false,
     platform_profile: "balanced",
     profile_choices: ["low-power", "balanced", "performance", "evil;rm"],
+    active_preset: "balanced",
+    preset_choices: ["quiet", "balanced", "performance", "turbo;id"],
     epp_summary: "balance_performance",
     kbd_brightness: 1,
     kbd_max_brightness: 2,
@@ -122,10 +124,38 @@ test("parseCtlStatus extracts writability map and allowlisted profile choices", 
   assert.equal(parsed.conservation, true)
   assert.equal(parsed.camera, false)
   assert.deepEqual(Array.from(parsed.profileChoices), ["low-power", "balanced", "performance"])
+  assert.deepEqual(Array.from(parsed.presetChoices), ["quiet", "balanced", "performance"])
+  assert.equal(parsed.activePreset, "balanced")
+  assert.equal(parsed.supportsPresets, true)
   assert.equal(parsed.writable.conservation_mode, true)
   assert.equal(parsed.writable.camera_power, false)
   assert.equal(parsed.anyWritable, true)
   assert.equal(Model.parseCtlStatus(JSON.stringify({ is_target_model: "yes" })), null)
+})
+
+test("parseAudioStatus filters to allowlisted music/dynamic modes and rejects legacy or bad payloads", () => {
+  const parsed = Model.parseAudioStatus(JSON.stringify({
+    active_mode: "music",
+    available_modes: ["music", "dynamic", "legacy", "<img src=x>", "music"],
+    no_suspend_installed: true,
+    quad_amp_ready: true,
+    ready: true
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.activeMode, "music")
+  assert.deepEqual(Array.from(parsed.availableModes), ["music", "dynamic"])
+  assert.equal(parsed.noSuspendInstalled, true)
+  assert.equal(parsed.quadAmpReady, true)
+  assert.equal(parsed.ready, true)
+
+  const legacyActive = Model.parseAudioStatus(JSON.stringify({
+    active_mode: "legacy",
+    available_modes: ["music"],
+    ready: true
+  }))
+  assert.equal(legacyActive.activeMode, "")
+
+  assert.equal(Model.parseAudioStatus(JSON.stringify({ ready: true })), null)
 })
 
 test("safeJsonParse rejects oversized, non-object, or malformed JSON", () => {
@@ -173,6 +203,13 @@ test("command builders enforce strict allowlists and reject injection", () => {
   assert.equal(Model.buildToggleCommand("prana", "fan-mode", true), null)
   assert.deepEqual(Array.from(Model.buildProfileCommand("prana", "balanced")), ["prana", "ctl", "profile", "balanced", "--json"])
   assert.equal(Model.buildProfileCommand("prana", "turbo;id"), null)
+  assert.deepEqual(Array.from(Model.buildPresetCommand("prana", "quiet")), ["prana", "ctl", "preset", "quiet", "--json"])
+  assert.deepEqual(Array.from(Model.buildPresetCommand("prana", "performance")), ["prana", "ctl", "preset", "performance", "--json"])
+  assert.equal(Model.buildPresetCommand("prana", "turbo;id"), null)
+  assert.deepEqual(Array.from(Model.buildAudioModeCommand("prana", "music")), ["prana", "audio", "set", "music", "--json"])
+  assert.deepEqual(Array.from(Model.buildAudioModeCommand("prana", "dynamic")), ["prana", "audio", "set", "dynamic", "--json"])
+  assert.equal(Model.buildAudioModeCommand("prana", "legacy"), null)
+  assert.equal(Model.buildAudioModeCommand("prana", "music;id"), null)
   assert.deepEqual(Array.from(Model.buildKbdCommand("prana", 2, 2)), ["prana", "ctl", "kbd", "2", "--json"])
   assert.equal(Model.buildKbdCommand("prana", 3, 2), null)
   assert.equal(Model.buildKbdCommand("prana", -1, 2), null)
