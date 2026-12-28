@@ -320,3 +320,27 @@ test("BarWidget uses atomic status probe with exit-2 fallback and clean ShellIpc
   assert.ok(ipcBlock)
   assert.equal(/\bproperty\b/.test(ipcBlock[1]), false, "ShellIpc must not declare custom properties")
 })
+
+test("thermal row stays visible when only effective PL1 telemetry is available", () => {
+  const Model = loadModel()
+  const parsed = Model.parseStatus(JSON.stringify({
+    schema_version: 2,
+    ok: true,
+    model: "LENOVO 83DN",
+    pkg_temp_mc: null,
+    effective_pl1_uw: 45000000,
+    thermald_clamp: false,
+    ctl_writable: {},
+    ctl_values: {},
+    summary: { ok: 1, warn: 0, fail: 0, needs_root: 0 },
+    issues: []
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.doctor.pkgTempMc, null)
+  assert.equal(parsed.doctor.effectivePl1Uw, 45000000)
+  assert.equal(parsed.doctor.thermaldClamp, false)
+
+  const barWidget = fs.readFileSync(path.join(repoRoot, "BarWidget.qml"), "utf8")
+  assert.match(barWidget, /function hasThermalsTelemetry\(\)[\s\S]*?doctorData\.effectivePl1Uw > 0/)
+  assert.equal((barWidget.match(/visible:\s*root\.hasThermalsTelemetry\(\)/g) || []).length, 2)
+})

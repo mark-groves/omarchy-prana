@@ -184,6 +184,13 @@ BarWidget {
     return parts.join(" · ")
   }
 
+  function hasThermalsTelemetry() {
+    if (!doctorData) return false
+    var hasTemp = doctorData.pkgTempMc !== null && doctorData.pkgTempMc !== undefined
+    var hasPl1 = doctorData.effectivePl1Uw !== null && doctorData.effectivePl1Uw !== undefined && doctorData.effectivePl1Uw > 0
+    return hasTemp || hasPl1 || !!doctorData.thermaldClamp
+  }
+
   function formatThermalsText() {
     if (!doctorData) return strings.t("label.thermalsNa")
     var parts = []
@@ -581,13 +588,13 @@ BarWidget {
         }
 
         PlainText {
-          visible: !!(root.doctorData && ((root.doctorData.pkgTempMc !== null && root.doctorData.pkgTempMc !== undefined) || root.doctorData.thermaldClamp))
+          visible: root.hasThermalsTelemetry()
           text: strings.t("label.thermals")
           font.pixelSize: Style.font.caption
           opacity: 0.72
         }
         PlainText {
-          visible: !!(root.doctorData && ((root.doctorData.pkgTempMc !== null && root.doctorData.pkgTempMc !== undefined) || root.doctorData.thermaldClamp))
+          visible: root.hasThermalsTelemetry()
           Layout.fillWidth: true
           horizontalAlignment: Text.AlignRight
           color: (root.doctorData && root.doctorData.thermaldClamp)
