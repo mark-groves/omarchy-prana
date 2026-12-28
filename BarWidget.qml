@@ -9,12 +9,16 @@ import "Model.js" as Model
 // Omarchy shell bar widget for `prana` (Lenovo Yoga Pro 9 16IMH9 / 83DN).
 //
 // Data flow:
-//   - Four read-only Quickshell.Io.Process probes (`prana doctor --json`,
-//     `prana ctl status --json`, `prana audio status --json`,
-//     `prana gpu clients --json`) populate bounded, sanitized view models parsed
-//     in Model.js.
+//   - One atomic `prana status --json` (schema_version: 2) probe populates
+//     bounded, sanitized view models parsed in Model.js.
+//   - If an older `prana` binary exits 2 (unknown `status` subcommand), the
+//     widget automatically falls back to the legacy 4 read-only probes
+//     (`doctor --json`, `ctl status --json`, `audio status --json`,
+//     `gpu clients --json`).
+//   - When the popup is open and `dgpu_client_count > 0`, `gpu clients --json`
+//     fetches active PID details on demand.
 //   - One serialized `controlProc` executes allowlisted `prana ctl` and
-//     `prana audio set` mutations.
+//     `prana audio set` mutations and parses structured stdout JSON errors.
 //   - Zero idle background polling unless the user opts in via `refreshSeconds`.
 BarWidget {
   id: root
@@ -31,26 +35,37 @@ BarWidget {
   property var ctlData: null
   property var audioData: null
   property var gpuData: null
-  // Store translation keys / exit codes rather than pre-rendered strings so
-  // live Omarchy language switches immediately re-translate error messages.
+  // Store translation keys / exit codes / sanitized error fields rather than
+  // pre-rendered strings so live Omarchy language switches re-translate errors.
   property string errorKey: ""
   property int controlErrorCode: 0
+  property string controlErrorTag: ""
+  property string controlErrorMessage: ""
+  property bool statusGotOutput: false
   property bool doctorGotOutput: false
+  property bool legacyFallback: false
 
   readonly property string pranaBinary: Model.resolveBinary(setting("binary", ""))
   readonly property int refreshSeconds: Model.clampRefreshSeconds(setting("refreshSeconds", 0))
   readonly property bool isPreview: previewState !== ""
   readonly property bool sessionLocked: !!(root.bar && root.bar.sessionLocked)
 
-  readonly property bool refreshing: doctorProc.running || ctlProc.running || audioProc.running || gpuProc.running || controlProc.running
+  readonly property bool refreshing: statusProc.running || doctorProc.running || ctlProc.running || audioProc.running || gpuProc.running || controlProc.running
   readonly property string dgpuStatus: gpuData ? gpuData.dgpuStatus : (doctorData ? doctorData.dgpuStatus : "unknown")
   readonly property bool discharging: doctorData ? doctorData.discharging : false
   readonly property int failCount: doctorData ? doctorData.failCount : 0
   readonly property int warnCount: doctorData ? doctorData.warnCount : 0
   readonly property string lastError: errorKey !== "" ? strings.t(errorKey) : ""
-  readonly property string controlError: controlErrorCode !== 0
-    ? strings.t("error.controlFailed").arg(Commons.I18n.formatNumber(controlErrorCode))
-    : ""
+  readonly property string controlError: {
+    if (controlErrorCode === 0) return ""
+    var codeText = controlErrorTag !== ""
+      ? controlErrorTag
+      : Commons.I18n.formatNumber(controlErrorCode)
+    if (controlErrorMessage !== "") {
+      return strings.t("error.controlFailedDetail").arg(codeText).arg(controlErrorMessage)
+    }
+    return strings.t("error.controlFailed").arg(codeText)
+  }
   readonly property bool hasError: errorKey !== ""
   readonly property bool urgentActive: Model.isUrgentState(dgpuStatus, discharging, failCount, hasError)
 
@@ -59,6 +74,7 @@ BarWidget {
   }
 
   function applyPreview() {
+    statusProc.running = false
     doctorProc.running = false
     ctlProc.running = false
     audioProc.running = false
@@ -70,14 +86,12 @@ BarWidget {
     gpuData = snap.gpu
     errorKey = ""
     controlErrorCode = 0
+    controlErrorTag = ""
+    controlErrorMessage = ""
+    legacyFallback = false
   }
 
-  function refreshAll(preserveControlError) {
-    if (previewState !== "") {
-      applyPreview()
-      return
-    }
-    if (!preserveControlError) controlErrorCode = 0
+  function refreshLegacy() {
     if (!doctorProc.running) {
       doctorGotOutput = false
       doctorProc.command = [root.pranaBinary, "doctor", "--json"]
@@ -97,15 +111,56 @@ BarWidget {
     }
   }
 
-  // Invoked via BarWidget.broadcast() after a control command so every monitor's
-  // bar instance refreshes while keeping any visible control error intact.
+  function refreshGpuClientsOnly() {
+    if (isPreview || gpuProc.running) return
+    gpuProc.command = [root.pranaBinary, "gpu", "clients", "--json"]
+    gpuProc.running = true
+  }
+
+  function refreshAll(preserveControlError) {
+    if (previewState !== "") {
+      applyPreview()
+      return
+    }
+    if (!preserveControlError) {
+      controlErrorCode = 0
+      controlErrorTag = ""
+      controlErrorMessage = ""
+      legacyFallback = false
+    }
+    if (legacyFallback) {
+      refreshLegacy()
+      return
+    }
+    if (!statusProc.running) {
+      statusGotOutput = false
+      statusProc.command = [root.pranaBinary, "status", "--json"]
+      statusProc.running = true
+    }
+  }
+
+  // Invoked via BarWidget.broadcast() after a control command or IPC refresh so
+  // every monitor's bar instance refreshes while keeping visible errors intact.
   function refreshFromSync() {
     refreshAll(true)
+  }
+
+  function ipcStateJson() {
+    return Model.buildIpcStateJson(
+      root.doctorData,
+      root.ctlData,
+      root.audioData,
+      root.gpuData,
+      root.hasError,
+      root.legacyFallback
+    )
   }
 
   function runControlCommand(argv) {
     if (isPreview || !argv || controlProc.running) return
     controlErrorCode = 0
+    controlErrorTag = ""
+    controlErrorMessage = ""
     controlProc.command = argv
     controlProc.running = true
   }
@@ -127,6 +182,42 @@ BarWidget {
       parts.push(strings.t("label.batteryHealth").arg(Commons.I18n.formatNumber(doctorData.batHealthX10 / 10.0, 1)))
     }
     return parts.join(" · ")
+  }
+
+  function hasThermalsTelemetry() {
+    if (!doctorData) return false
+    var hasTemp = doctorData.pkgTempMc !== null && doctorData.pkgTempMc !== undefined
+    var hasPl1 = doctorData.effectivePl1Uw !== null && doctorData.effectivePl1Uw !== undefined && doctorData.effectivePl1Uw > 0
+    return hasTemp || hasPl1 || !!doctorData.thermaldClamp
+  }
+
+  function formatThermalsText() {
+    if (!doctorData) return strings.t("label.thermalsNa")
+    var parts = []
+    if (doctorData.pkgTempMc !== null && doctorData.pkgTempMc !== undefined) {
+      parts.push(strings.t("label.tempCelsius").arg(Commons.I18n.formatNumber(Math.round(doctorData.pkgTempMc / 1000.0))))
+    }
+    if (doctorData.effectivePl1Uw !== null && doctorData.effectivePl1Uw !== undefined && doctorData.effectivePl1Uw > 0) {
+      parts.push(strings.t("label.pl1Watts").arg(Commons.I18n.formatNumber(doctorData.effectivePl1Uw / 1000000.0, 0)))
+    }
+    if (parts.length === 0) return strings.t("label.thermalsNa")
+    return parts.join(" · ")
+  }
+
+  function formatChargeTypeText() {
+    if (!doctorData || !doctorData.chargeType) return ""
+    if (doctorData.chargeType === "Fast") {
+      return strings.t("badge.rapidCharge").arg(doctorData.chargeType)
+    }
+    return doctorData.chargeType
+  }
+
+  function formatPpdDriftText() {
+    if (!doctorData || !doctorData.ppdDrift) return ""
+    if (doctorData.ppdProfile) {
+      return strings.t("badge.ppdDrift").arg(doctorData.ppdProfile)
+    }
+    return strings.t("badge.ppdDriftGeneric")
   }
 
   function formatFansText() {
@@ -224,6 +315,69 @@ BarWidget {
     onTriggered: root.refreshAll(true)
   }
 
+  ShellIpc {
+    id: pranaIpc
+    target: "markgroves.prana"
+
+    function refresh(): void { root.broadcast("refreshFromSync") }
+    function state(): string { return root.ipcStateJson() }
+  }
+
+  // Primary v2 atomic status probe (`prana status --json`).
+  Process {
+    id: statusProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.isPreview) return
+        var parsed = Model.parseStatus(text)
+        if (parsed) {
+          root.statusGotOutput = true
+          root.doctorData = parsed.doctor
+          root.ctlData = parsed.ctl
+          root.audioData = parsed.audio
+          if (parsed.gpu.totalClients === 0) {
+            root.gpuData = parsed.gpu
+          } else {
+            var prevClients = root.gpuData && Array.isArray(root.gpuData.clients)
+              ? root.gpuData.clients
+              : []
+            var existingClients = prevClients.length > parsed.gpu.totalClients
+              ? prevClients.slice(0, parsed.gpu.totalClients)
+              : prevClients
+            root.gpuData = {
+              dgpuStatus: parsed.gpu.dgpuStatus,
+              powerControl: parsed.gpu.powerControl,
+              unreadablePids: parsed.gpu.unreadablePids,
+              clients: existingClients,
+              totalClients: parsed.gpu.totalClients,
+              overflowCount: existingClients.length > 0
+                ? Math.max(0, parsed.gpu.totalClients - existingClients.length)
+                : 0
+            }
+            if (root.popupOpen) root.refreshGpuClientsOnly()
+          }
+          root.errorKey = ""
+        } else if (text && text.trim().length > 0) {
+          root.statusGotOutput = true
+          root.errorKey = "error.invalidJson"
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      if (root.isPreview) return
+      if (!root.statusGotOutput && exitCode === 2) {
+        root.legacyFallback = true
+        root.refreshLegacy()
+        return
+      }
+      if (!root.statusGotOutput && exitCode !== 0) {
+        root.errorKey = "error.binaryMissing"
+      }
+    }
+  }
+
+  // Legacy 4-probe fallback (used automatically when an older `prana` exits 2).
   Process {
     id: doctorProc
     stdout: StdioCollector {
@@ -280,16 +434,39 @@ BarWidget {
       onStreamFinished: {
         if (root.isPreview) return
         var parsed = Model.parseGpuClients(text)
-        if (parsed) root.gpuData = parsed
+        if (parsed) {
+          if (root.gpuData) {
+            parsed.powerControl = root.gpuData.powerControl || ""
+            parsed.unreadablePids = root.gpuData.unreadablePids || 0
+          }
+          root.gpuData = parsed
+        }
       }
     }
   }
 
   Process {
     id: controlProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.isPreview) return
+        var parsedErr = Model.parseControlError(text, root.controlErrorCode || 1)
+        if (parsedErr) {
+          root.controlErrorTag = parsedErr.code
+          root.controlErrorMessage = parsedErr.message
+        }
+      }
+    }
     onExited: function(exitCode) {
       if (root.isPreview) return
-      root.controlErrorCode = exitCode !== 0 ? exitCode : 0
+      if (exitCode !== 0) {
+        root.controlErrorCode = exitCode
+      } else {
+        root.controlErrorCode = 0
+        root.controlErrorTag = ""
+        root.controlErrorMessage = ""
+      }
       root.broadcast("refreshFromSync")
     }
   }
@@ -347,9 +524,11 @@ BarWidget {
 
           PlainText {
             width: parent.width
-            text: root.doctorData
-              ? strings.t("subtitle.modelBios").arg(root.doctorData.model).arg(root.doctorData.bios)
-              : strings.t("subtitle.loading")
+            text: !root.doctorData
+              ? strings.t("subtitle.loading")
+              : (root.doctorData.bios
+                  ? strings.t("subtitle.modelBios").arg(root.doctorData.model).arg(root.doctorData.bios)
+                  : strings.t("subtitle.modelOnly").arg(root.doctorData.model))
             font.pixelSize: Style.font.caption
             opacity: 0.72
           }
@@ -403,6 +582,40 @@ BarWidget {
         }
 
         PlainText {
+          visible: !!(root.doctorData && root.doctorData.chargeType)
+          text: strings.t("label.chargeType")
+          font.pixelSize: Style.font.caption
+          opacity: 0.72
+        }
+        PlainText {
+          visible: !!(root.doctorData && root.doctorData.chargeType)
+          Layout.fillWidth: true
+          horizontalAlignment: Text.AlignRight
+          color: (root.doctorData && root.doctorData.chargeType === "Fast")
+            ? Commons.Color.urgent
+            : Commons.Color.popups.text
+          text: root.formatChargeTypeText()
+          font.pixelSize: Style.font.caption
+        }
+
+        PlainText {
+          visible: root.hasThermalsTelemetry()
+          text: strings.t("label.thermals")
+          font.pixelSize: Style.font.caption
+          opacity: 0.72
+        }
+        PlainText {
+          visible: root.hasThermalsTelemetry()
+          Layout.fillWidth: true
+          horizontalAlignment: Text.AlignRight
+          color: (root.doctorData && root.doctorData.thermaldClamp)
+            ? Commons.Color.urgent
+            : Commons.Color.popups.text
+          text: root.formatThermalsText()
+          font.pixelSize: Style.font.caption
+        }
+
+        PlainText {
           text: strings.t("label.fans")
           font.pixelSize: Style.font.caption
           opacity: 0.72
@@ -446,6 +659,29 @@ BarWidget {
                 .arg(Commons.I18n.formatNumber(root.failCount))
             : "…"
           font.pixelSize: Style.font.caption
+        }
+      }
+
+      // Status warning badges (thermald clamp / PPD drift)
+      RowLayout {
+        visible: !!(root.doctorData && (root.doctorData.thermaldClamp || root.doctorData.ppdDrift))
+        width: parent.width
+        spacing: Style.space(6)
+
+        PlainText {
+          visible: !!(root.doctorData && root.doctorData.thermaldClamp)
+          text: strings.t("badge.thermalClamp")
+          color: Commons.Color.urgent
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+
+        PlainText {
+          visible: !!(root.doctorData && root.doctorData.ppdDrift)
+          text: root.formatPpdDriftText()
+          color: Commons.Color.urgent
+          font.pixelSize: Style.font.caption
+          font.bold: true
         }
       }
 
@@ -665,7 +901,7 @@ BarWidget {
         spacing: Style.space(3)
 
         PlainText {
-          visible: !root.gpuData || root.gpuData.clients.length === 0
+          visible: !root.gpuData || root.gpuData.totalClients === 0
           width: parent.width
           text: strings.t("label.noClients")
           font.pixelSize: Style.font.caption

@@ -2,6 +2,7 @@
   "title": "Prana",
   "subtitle.loading": "Reading hardware telemetry…",
   "subtitle.modelBios": "%1 · BIOS %2",
+  "subtitle.modelOnly": "%1",
   "tooltip.loading": "Prana — loading hardware status",
   "tooltip.error": "Prana — %1",
   "tooltip.summary": "Prana · %1 · dGPU %2 · %3",
@@ -13,6 +14,15 @@
   "section.gpu": "Discrete GPU",
   "section.findings": "Diagnostics",
   "label.battery": "Battery",
+  "label.chargeType": "Charge type",
+  "label.thermals": "Thermals",
+  "label.tempCelsius": "%1 °C",
+  "label.pl1Watts": "PL1 %1 W",
+  "label.thermalsNa": "n/a",
+  "badge.thermalClamp": "thermald clamp",
+  "badge.rapidCharge": "%1 (rapid)",
+  "badge.ppdDrift": "PPD drift (%1)",
+  "badge.ppdDriftGeneric": "PPD drift",
   "label.fans": "Fans",
   "label.profile": "Profile",
   "label.health": "Health",
@@ -49,5 +59,6 @@
   "audio.dynamic": "Dynamic",
   "error.binaryMissing": "Could not run prana CLI",
   "error.invalidJson": "Invalid JSON from prana",
-  "error.controlFailed": "Control update failed (%1)"
+  "error.controlFailed": "Control update failed (%1)",
+  "error.controlFailedDetail": "Control update failed (%1): %2"
 }
