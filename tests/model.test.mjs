@@ -1344,15 +1344,933 @@ test("daemon RPC builders emit valid single-line NDJSON and enforce strict allow
 })
 
 // ---------------------------------------------------------------------------
-// 9. Preview snapshots for all 7 modes
+// 9. Phase 3 Validators & Version Parsing
 // ---------------------------------------------------------------------------
 
-test("previewSnapshot returns well-formed snapshots for all 7 modes plus fallback", () => {
+test("isValidRemediationId accepts safe IDs and rejects flags, whitespace, metachars, and overlength strings", () => {
+  assert.equal(Model.isValidRemediationId("REM_SET_CHARGE_TYPE_LONG_LIFE"), true)
+  assert.equal(Model.isValidRemediationId("rem.foo:bar-1"), true)
+  assert.equal(Model.isValidRemediationId("A".repeat(64)), true)
+
+  for (const bad of [
+    "",
+    "-flag",
+    "--all",
+    "REM SPACE",
+    "REM;id",
+    "REM|cat",
+    "REM/path",
+    "../etc",
+    "REM\nid",
+    "A".repeat(65),
+    null,
+    undefined,
+    42,
+    {}
+  ]) {
+    assert.equal(Model.isValidRemediationId(bad), false, `expected invalid remediation id: ${String(bad)}`)
+  }
+})
+
+test("isValidAudioPresetName accepts safe preset names and rejects traversal, flags, hidden files, and metachars", () => {
+  assert.equal(Model.isValidAudioPresetName("studio-flat"), true)
+  assert.equal(Model.isValidAudioPresetName("desk_eq.1"), true)
+  assert.equal(Model.isValidAudioPresetName("p".repeat(64)), true)
+
+  for (const bad of [
+    "",
+    ".",
+    "..",
+    "../etc",
+    "foo..bar",
+    "-flag",
+    ".hidden",
+    "a/b",
+    "foo;id",
+    "with space",
+    "foo\nbar",
+    "p".repeat(65),
+    null,
+    undefined,
+    123
+  ]) {
+    assert.equal(Model.isValidAudioPresetName(bad), false, `expected invalid audio preset name: ${String(bad)}`)
+  }
+})
+
+test("normalizeBtCodec normalizes allowlisted A2DP/LE codecs and rejects HFP or invalid inputs", () => {
+  assert.equal(Model.normalizeBtCodec("LDAC"), "ldac")
+  assert.equal(Model.normalizeBtCodec("aptX HD"), "aptx-hd")
+  assert.equal(Model.normalizeBtCodec("aptx_hd"), "aptx-hd")
+  assert.equal(Model.normalizeBtCodec("aptxhd"), "aptx-hd")
+  assert.equal(Model.normalizeBtCodec("aptX"), "aptx")
+  assert.equal(Model.normalizeBtCodec("AAC"), "aac")
+  assert.equal(Model.normalizeBtCodec("SBC-XQ"), "sbc-xq")
+  assert.equal(Model.normalizeBtCodec("sbc_xq"), "sbc-xq")
+  assert.equal(Model.normalizeBtCodec("sbcxq"), "sbc-xq")
+  assert.equal(Model.normalizeBtCodec("SBC"), "sbc")
+  assert.equal(Model.normalizeBtCodec("LC3"), "lc3")
+  assert.equal(Model.normalizeBtCodec("A2DP"), "a2dp")
+
+  for (const bad of ["mSBC", "CVSD", "hfp", "opus", "ldac;id", "ldac\n", "", "   ", null, undefined, 99]) {
+    assert.equal(Model.normalizeBtCodec(bad), "", `expected rejected BT codec: ${String(bad)}`)
+  }
+})
+
+test("parsePranaVersion parses semver strings, classifies v0.3+, and rejects garbage", () => {
+  const v3 = Model.parsePranaVersion("0.3.0\n")
+  assert.ok(v3)
+  assert.equal(v3.major, 0)
+  assert.equal(v3.minor, 3)
+  assert.equal(v3.patch, 0)
+  assert.equal(v3.isV3, true)
+
+  const v2 = Model.parsePranaVersion("0.2.0\n")
+  assert.ok(v2)
+  assert.equal(v2.major, 0)
+  assert.equal(v2.minor, 2)
+  assert.equal(v2.patch, 0)
+  assert.equal(v2.isV3, false)
+
+  const v1 = Model.parsePranaVersion("prana 1.0.2")
+  assert.ok(v1)
+  assert.equal(v1.major, 1)
+  assert.equal(v1.minor, 0)
+  assert.equal(v1.patch, 2)
+  assert.equal(v1.isV3, true)
+
+  const prerelease = Model.parsePranaVersion("prana v0.3.1-rc1\n")
+  assert.ok(prerelease)
+  assert.equal(prerelease.isV3, true)
+
+  for (const bad of ["", "prana", "garbage", "v1.2", null, undefined, 123]) {
+    assert.equal(Model.parsePranaVersion(bad), null)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 10. Phase 3 Triage Parsers (parseExplain & parseFixReport)
+// ---------------------------------------------------------------------------
+
+test("parseExplain parses causal chains from JSON string or object, neutralizes markup, clamps bounds, and enforces remediation safety", () => {
+  const payload = {
+    schema_version: 2,
+    ok: true,
+    root: "<img src=x>Battery and GPU wake chains\n",
+    chains: [
+      {
+        id: "BAT_RAPID_CHARGE",
+        title: "<b>Rapid Charge active</b>",
+        severity: "fail",
+        confidence_pct: 92.4,
+        summary: "<script>Fast charge while warm</script>\tline2",
+        evidence: [
+          "<i>charge_type=Fast</i>",
+          "pkg_temp=76C\x00"
+        ],
+        remediations: [
+          {
+            id: "REM_SET_CHARGE_TYPE_LONG_LIFE",
+            tier: "autonomous_safe",
+            title: "<b>Switch to Long Life</b>",
+            summary: "Applies verified safe sysfs setting",
+            requires_reboot: false,
+            polkit_reason: "",
+            argv: ["prana", "ctl", "charge-type", "Long_Life"]
+          },
+          {
+            id: "REM_ROOT_INSPECT",
+            tier: "human_gated",
+            title: "Inspect root PIDs",
+            summary: "Requires sudo",
+            requires_reboot: true,
+            polkit_reason: "<a href=x>Root required for /proc/fd</a>",
+            argv: ["sudo", "prana", "gpu", "clients"]
+          },
+          {
+            id: "REM_OBSERVE_ONLY",
+            tier: "observe",
+            title: "Check GPU clients",
+            summary: "Read-only inspection",
+            argv: ["prana", "gpu", "clients", "--json"]
+          },
+          {
+            id: "--evil-flag",
+            tier: "autonomous_safe",
+            title: "Malicious ID should be blocked",
+            summary: "Must not allow apply"
+          }
+        ]
+      }
+    ],
+    observability_gaps: ["<img src=x>12 root PIDs unreadable\n"]
+  }
+
+  // Accepts both JSON string and pre-parsed object.
+  for (const input of [JSON.stringify(payload), payload]) {
+    const parsed = Model.parseExplain(input)
+    assert.ok(parsed)
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.root.includes("<"), false)
+    assert.equal(parsed.root.includes("\n"), false)
+    assert.equal(parsed.chains.length, 1)
+
+    const chain = parsed.chains[0]
+    assert.equal(chain.id, "BAT_RAPID_CHARGE")
+    assert.equal(chain.severity, "fail")
+    assert.equal(chain.confidencePct, 92)
+    assert.equal(chain.title.includes("<"), false)
+    assert.equal(chain.summary.includes("<"), false)
+    assert.equal(chain.summary.includes("\t"), false)
+    assert.equal(chain.evidence.length, 2)
+    assert.equal(chain.evidence[0].includes("<"), false)
+    assert.equal(chain.evidence[1].includes("\x00"), false)
+
+    assert.equal(chain.remediations.length, 4)
+    // Tier 1: autonomous_safe with valid ID -> canApplySafe: true
+    assert.equal(chain.remediations[0].tier, "autonomous_safe")
+    assert.equal(chain.remediations[0].id, "REM_SET_CHARGE_TYPE_LONG_LIFE")
+    assert.equal(chain.remediations[0].canApplySafe, true)
+    assert.equal(chain.remediations[0].title.includes("<"), false)
+    assert.equal(chain.remediations[0].argvPreview, "prana ctl charge-type Long_Life")
+
+    // Tier 2: human_gated -> canApplySafe: false, polkitReason & requiresReboot preserved
+    assert.equal(chain.remediations[1].tier, "human_gated")
+    assert.equal(chain.remediations[1].canApplySafe, false)
+    assert.equal(chain.remediations[1].requiresReboot, true)
+    assert.equal(chain.remediations[1].polkitReason.includes("<"), false)
+    assert.match(chain.remediations[1].polkitReason, /Root required/)
+
+    // Tier 0: observe -> canApplySafe: false
+    assert.equal(chain.remediations[2].tier, "observe")
+    assert.equal(chain.remediations[2].canApplySafe, false)
+
+    // Invalid remediation ID on autonomous_safe -> clears id & disables canApplySafe
+    assert.equal(chain.remediations[3].tier, "autonomous_safe")
+    assert.equal(chain.remediations[3].id, "")
+    assert.equal(chain.remediations[3].canApplySafe, false)
+
+    assert.equal(parsed.observabilityGaps.length, 1)
+    assert.equal(parsed.observabilityGaps[0].includes("<"), false)
+    assert.equal(parsed.observabilityGap, parsed.observabilityGaps[0])
+  }
+
+  // Bounds clamping across chains, evidence, remediations, and observability gaps.
+  const huge = Model.parseExplain({
+    ok: true,
+    chains: Array.from({ length: Model.MAX_CHAINS + 5 }, (_, i) => ({
+      id: `C_${i}`,
+      title: `Chain ${i}`,
+      confidence_pct: 200,
+      evidence: Array.from({ length: Model.MAX_EVIDENCE + 4 }, (_, e) => `ev-${e}`),
+      remediations: Array.from({ length: Model.MAX_REMEDIATIONS + 4 }, (_, r) => ({
+        id: `REM_${r}`,
+        tier: "observe",
+        title: `Rem ${r}`
+      }))
+    })),
+    observability_gaps: Array.from({ length: Model.MAX_OBSERVABILITY_GAPS + 4 }, (_, g) => `gap-${g}`)
+  })
+  assert.ok(huge)
+  assert.equal(huge.chains.length, Model.MAX_CHAINS)
+  assert.equal(huge.chains[0].confidencePct, 100)
+  assert.equal(huge.chains[0].evidence.length, Model.MAX_EVIDENCE)
+  assert.equal(huge.chains[0].remediations.length, Model.MAX_REMEDIATIONS)
+  assert.equal(huge.observabilityGaps.length, Model.MAX_OBSERVABILITY_GAPS)
+
+  // Rejects ErrorEnvelope and malformed payloads.
+  assert.equal(Model.parseExplain(JSON.stringify({
+    schema_version: 2,
+    ok: false,
+    error: { code: "INTERNAL", message: "boom" }
+  })), null)
+  assert.equal(Model.parseExplain(""), null)
+  assert.equal(Model.parseExplain("[]"), null)
+  assert.equal(Model.parseExplain({ ok: true }), null)
+})
+
+test("parseFixReport handles applied, rolled_back, refused_human_gated, unknown_ids, and ErrorEnvelope", () => {
+  const applied = Model.parseFixReport(JSON.stringify({
+    ok: true,
+    apply_safe: true,
+    applied_count: 1,
+    rolled_back_count: 0,
+    refused_count: 0,
+    failed_count: 0,
+    unknown_ids: [],
+    tier1_safe: [
+      {
+        id: "REM_SET_CHARGE_TYPE_LONG_LIFE",
+        chain_id: "BAT_RAPID_CHARGE",
+        tier: "autonomous_safe",
+        title: "Switch charge type",
+        status: "applied",
+        rolled_back: false,
+        detail: "Verified Long_Life"
+      }
+    ],
+    tier2_human_gated: [],
+    observe: []
+  }), 0)
+  assert.ok(applied)
+  assert.equal(applied.ok, true)
+  assert.equal(applied.applySafe, true)
+  assert.equal(applied.isErrorEnvelope, false)
+  assert.equal(applied.appliedCount, 1)
+  assert.equal(applied.tier1Safe.length, 1)
+  assert.equal(applied.tier1Safe[0].status, "applied")
+  assert.equal(applied.firstDetail, "Verified Long_Life")
+
+  const rolledBack = Model.parseFixReport({
+    ok: false,
+    apply_safe: true,
+    applied_count: 0,
+    rolled_back_count: 1,
+    refused_count: 0,
+    failed_count: 1,
+    tier1_safe: [
+      {
+        id: "REM_SET_CHARGE_TYPE_LONG_LIFE",
+        status: "rolled_back",
+        rolled_back: true,
+        detail: "<b>Readback mismatch; reverted</b>"
+      }
+    ]
+  }, 1)
+  assert.ok(rolledBack)
+  assert.equal(rolledBack.ok, false)
+  assert.equal(rolledBack.rolledBackCount, 1)
+  assert.equal(rolledBack.tier1Safe[0].rolledBack, true)
+  assert.equal(rolledBack.firstDetail.includes("<"), false)
+
+  const refused = Model.parseFixReport({
+    ok: false,
+    apply_safe: true,
+    applied_count: 0,
+    rolled_back_count: 0,
+    refused_count: 1,
+    failed_count: 0,
+    tier1_safe: [],
+    tier2_human_gated: [
+      {
+        id: "REM_ROOT_INSPECT",
+        tier: "human_gated",
+        status: "refused_human_gated",
+        polkit_reason: "Requires root",
+        detail: "Refused under --apply-safe"
+      }
+    ]
+  }, 1)
+  assert.ok(refused)
+  assert.equal(refused.refusedCount, 1)
+  assert.equal(refused.tier2HumanGated.length, 1)
+  assert.equal(refused.tier2HumanGated[0].status, "refused_human_gated")
+  assert.equal(refused.firstDetail, "Refused under --apply-safe")
+
+  const unknown = Model.parseFixReport({
+    ok: false,
+    apply_safe: true,
+    applied_count: 0,
+    unknown_ids: ["REM_NO_SUCH_ID"],
+    tier1_safe: []
+  }, 2)
+  assert.ok(unknown)
+  assert.deepEqual(Array.from(unknown.unknownIds), ["REM_NO_SUCH_ID"])
+
+  const envelope = Model.parseFixReport(JSON.stringify({
+    schema_version: 2,
+    ok: false,
+    command: "fix",
+    error: { code: "PERMISSION_DENIED", message: "<script>udev rule missing</script>" }
+  }), 1)
+  assert.ok(envelope)
+  assert.equal(envelope.ok, false)
+  assert.equal(envelope.isErrorEnvelope, true)
+  assert.equal(envelope.code, "PERMISSION_DENIED")
+  assert.equal(envelope.message.includes("<"), false)
+  assert.equal(envelope.failedCount, 1)
+
+  assert.equal(Model.parseFixReport("not json", 1), null)
+  assert.equal(Model.parseFixReport({ ok: true }, 0), null)
+})
+
+// ---------------------------------------------------------------------------
+// 11. Phase 3 Audio Parsers (Health, Bluetooth, BT Codec Report, Audio List)
+// ---------------------------------------------------------------------------
+
+test("parseAudioHealth handles healthy and degraded payloads, neutralizes markup, and rejects ErrorEnvelope", () => {
+  const healthy = Model.parseAudioHealth(JSON.stringify({
+    healthy: true,
+    dummy_output_active: false,
+    sink_count: 2,
+    source_count: 2,
+    total_xruns: 0,
+    total_errors: 0,
+    default_sink: "alsa_output.pci-0000_00_1f.3.analog-stereo",
+    default_source: "alsa_input.pci-0000_00_1f.3.analog-stereo",
+    default_clock_rate: 48000,
+    default_clock_quantum: 1024,
+    bt_device_count: 0,
+    bt_hfp_stuck_count: 0,
+    issues: []
+  }))
+  assert.ok(healthy)
+  assert.equal(healthy.healthy, true)
+  assert.equal(healthy.dummyOutputActive, false)
+  assert.equal(healthy.clockRate, 48000)
+  assert.equal(healthy.clockQuantum, 1024)
+  assert.equal(healthy.issues.length, 0)
+
+  const degraded = Model.parseAudioHealth({
+    healthy: false,
+    dummy_output_active: true,
+    sink_count: 1,
+    source_count: 1,
+    total_xruns: 19,
+    total_errors: 3,
+    default_sink: "<b>auto_null</b>",
+    default_source: "<i>none</i>",
+    default_clock_rate: 44100,
+    default_clock_quantum: 512,
+    bt_device_count: 1,
+    bt_hfp_stuck_count: 1,
+    issues: [
+      "<img src=x>Dummy Output active",
+      "Headset stuck in HFP/mSBC",
+      "Issue 3",
+      "Issue 4",
+      "Issue 5",
+      "Issue 6 (exceeds MAX_FINDINGS)"
+    ]
+  })
+  assert.ok(degraded)
+  assert.equal(degraded.healthy, false)
+  assert.equal(degraded.dummyOutputActive, true)
+  assert.equal(degraded.totalXruns, 19)
+  assert.equal(degraded.totalErrors, 3)
+  assert.equal(degraded.clockRate, 44100)
+  assert.equal(degraded.clockQuantum, 512)
+  assert.equal(degraded.btHfpStuckCount, 1)
+  assert.equal(degraded.defaultSink.includes("<"), false)
+  assert.equal(degraded.issues.length, Model.MAX_FINDINGS)
+  assert.equal(degraded.issues[0].includes("<"), false)
+
+  assert.equal(Model.parseAudioHealth({ ok: false, error: { code: "NO_PW", message: "pipewire down" } }), null)
+  assert.equal(Model.parseAudioHealth({ sink_count: 1 }), null)
+})
+
+test("parseAudioBt ranks A2DP codecs excluding HFP, falls back to a2dp, bounds devices, and sanitizes markup", () => {
+  const parsed = Model.parseAudioBt(JSON.stringify({
+    hfp_stuck_count: 1,
+    devices: [
+      {
+        device_id: 84,
+        device_name: "bluez_card.AA_BB_CC",
+        description: "<b>Sony WH-1000XM5</b>",
+        node_name: "bluez_output.AA_BB_CC.1",
+        active_profile: "headset-head-unit-msbc",
+        active_codec: "mSBC",
+        hfp_stuck_warning: true,
+        available_profiles: [
+          { name: "headset-head-unit-msbc", codec: "mSBC", available: true },
+          { name: "headset-head-unit-cvsd", codec: "CVSD", available: true },
+          { name: "a2dp-sink-sbc", codec: "SBC", available: true },
+          { name: "a2dp-sink-lc3", codec: "LC3", available: true },
+          { name: "a2dp-sink-sbc_xq", codec: "SBC-XQ", available: true },
+          { name: "a2dp-sink-aac", codec: "AAC", available: true },
+          { name: "a2dp-sink-aptx", codec: "aptX", available: true },
+          { name: "a2dp-sink-aptx_hd", codec: "aptX HD", available: true },
+          { name: "a2dp-sink-ldac", codec: "LDAC", available: true },
+          { name: "a2dp-sink-unavailable", codec: "LDAC", available: false }
+        ]
+      },
+      {
+        device_id: 99,
+        device_name: "bluez_card.11_22_33",
+        description: "Plain Headset",
+        active_profile: "headset-head-unit-cvsd",
+        active_codec: "CVSD",
+        hfp_stuck_warning: false,
+        available_profiles: [
+          { name: "headset-head-unit-cvsd", codec: "CVSD", available: true }
+        ]
+      }
+    ]
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.hfpStuckCount, 1)
+  assert.equal(parsed.hasStuckDevice, true)
+  assert.equal(parsed.devices.length, 2)
+
+  const xm5 = parsed.devices[0]
+  assert.equal(xm5.deviceId, 84)
+  assert.equal(xm5.description.includes("<"), false)
+  assert.equal(xm5.hfpStuckWarning, true)
+  assert.equal(xm5.activeCodecSlug, "")
+  assert.deepEqual(
+    Array.from(xm5.availableCodecs),
+    ["ldac", "aptx-hd", "aptx", "aac", "sbc-xq", "lc3", "sbc"]
+  )
+  assert.equal(xm5.bestA2dpCodec, "ldac")
+  assert.deepEqual(
+    Array.from(xm5.availableCodecOptions, (o) => ({ value: o.value, label: o.label })),
+    [
+      { value: "ldac", label: "LDAC" },
+      { value: "aptx-hd", label: "aptX HD" },
+      { value: "aptx", label: "aptX" },
+      { value: "aac", label: "AAC" },
+      { value: "sbc-xq", label: "SBC-XQ" },
+      { value: "lc3", label: "LC3" },
+      { value: "sbc", label: "SBC" }
+    ]
+  )
+
+  // Device without A2DP codec profiles falls back to "a2dp".
+  const fallbackDev = parsed.devices[1]
+  assert.deepEqual(Array.from(fallbackDev.availableCodecs), [])
+  assert.equal(fallbackDev.bestA2dpCodec, "a2dp")
+
+  // Device list capped at MAX_BT_DEVICES.
+  const many = Model.parseAudioBt({
+    hfp_stuck_count: 0,
+    devices: Array.from({ length: Model.MAX_BT_DEVICES + 4 }, (_, i) => ({
+      device_id: i + 1,
+      device_name: `card-${i}`,
+      available_profiles: []
+    }))
+  })
+  assert.ok(many)
+  assert.equal(many.devices.length, Model.MAX_BT_DEVICES)
+
+  assert.equal(Model.parseAudioBt({ ok: false, error: { code: "NO_BT", message: "missing" } }), null)
+  assert.equal(Model.parseAudioBt({}), null)
+})
+
+test("parseAudioBtCodecReport parses verified success, unverified failure, and ErrorEnvelope", () => {
+  const ok = Model.parseAudioBtCodecReport(JSON.stringify({
+    ok: true,
+    verified: true,
+    applied: true,
+    dry_run: false,
+    device_id: 84,
+    description: "<b>Sony WH-1000XM5</b>",
+    requested_codec: "ldac",
+    active_codec: "LDAC",
+    target_codec: "ldac"
+  }), 0)
+  assert.ok(ok)
+  assert.equal(ok.ok, true)
+  assert.equal(ok.verified, true)
+  assert.equal(ok.applied, true)
+  assert.equal(ok.deviceId, 84)
+  assert.equal(ok.activeCodec, "LDAC")
+  assert.equal(ok.description.includes("<"), false)
+
+  const unverified = Model.parseAudioBtCodecReport({
+    ok: false,
+    verified: false,
+    applied: true,
+    device_id: 84,
+    requested_codec: "ldac",
+    active_codec: "mSBC",
+    message: "<img src=x>Stream stayed on mSBC"
+  }, 1)
+  assert.ok(unverified)
+  assert.equal(unverified.ok, false)
+  assert.equal(unverified.verified, false)
+  assert.equal(unverified.message.includes("<"), false)
+
+  const env = Model.parseAudioBtCodecReport(JSON.stringify({
+    schema_version: 2,
+    ok: false,
+    error: { code: "DEVICE_NOT_FOUND", message: "<b>No BT card</b>", detail: "id=84" }
+  }), 1)
+  assert.ok(env)
+  assert.equal(env.ok, false)
+  assert.equal(env.verified, false)
+  assert.equal(env.code, "DEVICE_NOT_FOUND")
+  assert.equal(env.message.includes("<"), false)
+  assert.equal(env.note, "id=84")
+
+  assert.equal(Model.parseAudioBtCodecReport("invalid", 1), null)
+})
+
+test("parseAudioList accepts built-ins & valid custom presets, rejects malicious names, deduplicates, and caps size", () => {
+  const parsed = Model.parseAudioList(JSON.stringify({
+    active: "studio-flat",
+    filter_unit: "<b>prana-speaker-tuning.service</b>",
+    restart_free: true,
+    presets: [
+      { name: "music", label: "Music", kind: "dolby", active: false },
+      { name: "dynamic", label: "Dynamic", kind: "dolby", active: false },
+      { name: "off", label: "Off", kind: "bypass", active: false },
+      { name: "studio-flat", label: "<script>Studio Flat</script>", kind: "user", active: true },
+      { name: "studio-flat", label: "Duplicate", kind: "user", active: false },
+      { name: "../escape", label: "Traversal", kind: "user" },
+      { name: "-flag", label: "Flag", kind: "user" },
+      { name: ".hidden", label: "Hidden", kind: "user" },
+      { name: "a;id", label: "Inject", kind: "user" }
+    ]
+  }))
+  assert.ok(parsed)
+  assert.equal(parsed.active, "studio-flat")
+  assert.equal(parsed.restartFree, true)
+  assert.equal(parsed.filterUnit.includes("<"), false)
+  assert.deepEqual(Array.from(parsed.availableModes), ["music", "dynamic", "off", "studio-flat"])
+  assert.deepEqual(Array.from(parsed.customPresets), ["studio-flat"])
+  assert.equal(parsed.presets.length, 4)
+  assert.equal(parsed.presets[3].label.includes("<"), false)
+
+  // Caps at MAX_AUDIO_PRESETS.
+  const many = Model.parseAudioList({
+    active: "preset-0",
+    restart_free: false,
+    presets: Array.from({ length: Model.MAX_AUDIO_PRESETS + 6 }, (_, i) => ({
+      name: `preset-${i}`,
+      kind: "user"
+    }))
+  })
+  assert.ok(many)
+  assert.equal(many.presets.length, Model.MAX_AUDIO_PRESETS)
+  assert.equal(many.restartFree, false)
+
+  assert.equal(Model.parseAudioList({ ok: false, error: { code: "ERR", message: "fail" } }), null)
+  assert.equal(Model.parseAudioList({ active: "music" }), null)
+})
+
+// ---------------------------------------------------------------------------
+// 12. Phase 3 Display & Bundle Parsers
+// ---------------------------------------------------------------------------
+
+test("parseDisplayStatus joins monitors with connectors, extracts Hz/VRR/HDR/dGPU-wired, and handles headless systems", () => {
+  const rich = Model.parseDisplayStatus(JSON.stringify({
+    compositor: "hyprland",
+    connectors: [
+      {
+        port_name: "eDP-1",
+        status: "connected",
+        enabled: true,
+        is_internal: true,
+        gpu_driver: "i915",
+        gpu_is_dgpu: false,
+        vrr_min_hz: 48,
+        vrr_max_hz: 165,
+        hdr_static_metadata_present: true,
+        display_name: "<b>LEN160-3.2K</b>"
+      },
+      {
+        port_name: "DP-1",
+        status: "connected",
+        enabled: true,
+        is_internal: false,
+        gpu_driver: "nvidia_drm",
+        gpu_is_dgpu: true,
+        vrr_min_hz: 48,
+        vrr_max_hz: 144,
+        hdr_static_metadata_present: false
+      }
+    ],
+    monitors: [
+      {
+        name: "eDP-1",
+        description: "<img src=x>Internal 3.2K",
+        width: 3200,
+        height: 2000,
+        refresh_hz_x100: 16501,
+        scale: 2,
+        vrr: true,
+        focused: true,
+        disabled: false
+      },
+      {
+        name: "DP-1",
+        width: 3840,
+        height: 2160,
+        refresh_hz_x100: 14398,
+        scale_x100: 150,
+        vrr: false,
+        disabled: false
+      }
+    ]
+  }))
+  assert.ok(rich)
+  assert.equal(rich.compositor, "hyprland")
+  assert.equal(rich.hyprlandAvailable, true)
+  assert.equal(rich.hasOutputs, true)
+  assert.equal(rich.monitors.length, 2)
+  assert.ok(rich.primary)
+  assert.equal(rich.primary.name, "eDP-1")
+  assert.equal(rich.primary.displayName.includes("<"), false)
+  assert.equal(rich.primary.refreshHz, 165.01)
+  assert.equal(rich.primary.refreshHzRounded, 165)
+  assert.equal(rich.primary.vrrActive, true)
+  assert.equal(rich.primary.vrrSupported, true)
+  assert.equal(rich.primary.vrrMinHz, 48)
+  assert.equal(rich.primary.vrrMaxHz, 165)
+  assert.equal(rich.primary.hdrSupported, true)
+  assert.equal(rich.primary.dgpuWired, false)
+  assert.equal(rich.monitors[1].dgpuWired, true)
+  assert.equal(rich.monitors[1].scale, "1.5")
+  assert.equal(rich.anyDgpuWired, true)
+  assert.deepEqual(Array.from(rich.dgpuWiredOutputs), ["DP-1"])
+
+  // Headless system: compositor "none", empty monitors & disconnected connectors.
+  const headless = Model.parseDisplayStatus({
+    compositor: "none",
+    monitors: [],
+    connectors: [
+      { port_name: "DP-1", status: "disconnected", enabled: false, is_internal: false, gpu_is_dgpu: true }
+    ]
+  })
+  assert.ok(headless)
+  assert.equal(headless.hyprlandAvailable, false)
+  assert.equal(headless.hasOutputs, false)
+  assert.equal(headless.primary, null)
+  assert.equal(headless.anyDgpuWired, false)
+
+  assert.equal(Model.parseDisplayStatus({ ok: false, error: { code: "ERR", message: "boom" } }), null)
+  assert.equal(Model.parseDisplayStatus({ monitors: [] }), null)
+})
+
+test("parseDisplayAcSwitchReport handles applied, skipped, and UNSAFE_SETTING ErrorEnvelope", () => {
+  const applied = Model.parseDisplayAcSwitchReport(JSON.stringify({
+    ok: true,
+    applied: true,
+    requested_mode: "battery",
+    resolved_mode: "battery",
+    output: "eDP-1",
+    target_mode: "3200x2000@60",
+    target_hz: 60,
+    target_vrr: 0
+  }), 0)
+  assert.ok(applied)
+  assert.equal(applied.ok, true)
+  assert.equal(applied.applied, true)
+  assert.equal(applied.output, "eDP-1")
+  assert.equal(applied.targetHz, 60)
+  assert.equal(applied.targetVrr, 0)
+
+  const skipped = Model.parseDisplayAcSwitchReport({
+    ok: true,
+    applied: false,
+    skipped_reason: "<b>Already on 60 Hz</b>",
+    requested_mode: "battery",
+    resolved_mode: "battery"
+  }, 0)
+  assert.ok(skipped)
+  assert.equal(skipped.ok, true)
+  assert.equal(skipped.applied, false)
+  assert.equal(skipped.skippedReason.includes("<"), false)
+
+  const unsafe = Model.parseDisplayAcSwitchReport(JSON.stringify({
+    schema_version: 2,
+    ok: false,
+    command: "display ac-switch",
+    error: {
+      code: "UNSAFE_SETTING",
+      message: "<script>Refused unsafe refresh mode</script>"
+    }
+  }), 1)
+  assert.ok(unsafe)
+  assert.equal(unsafe.ok, false)
+  assert.equal(unsafe.applied, false)
+  assert.equal(unsafe.code, "UNSAFE_SETTING")
+  assert.equal(unsafe.message.includes("<"), false)
+
+  assert.equal(Model.parseDisplayAcSwitchReport("bad", 1), null)
+})
+
+test("parseBundleReport distinguishes bundleWritten from ok=false hardware issues and handles ErrorEnvelope", () => {
+  // Hardware issues present -> ok: false, but out_dir written -> bundleWritten: true
+  const withIssues = Model.parseBundleReport(JSON.stringify({
+    ok: false,
+    out_dir: "/home/alice/prana-bundle-20260515-103005",
+    files: ["doctor.json", "explain.json", "<b>status.json</b>"],
+    file_count: 3,
+    issue_count: 2,
+    chain_count: 1,
+    remediation_count: 1,
+    redaction_policy: "strict-v1"
+  }), 1)
+  assert.ok(withIssues)
+  assert.equal(withIssues.ok, false)
+  assert.equal(withIssues.bundleWritten, true)
+  assert.equal(withIssues.outDir, "/home/alice/prana-bundle-20260515-103005")
+  assert.equal(withIssues.fileCount, 3)
+  assert.equal(withIssues.issueCount, 2)
+  assert.equal(withIssues.chainCount, 1)
+  assert.equal(withIssues.remediationCount, 1)
+  assert.equal(withIssues.files[2].includes("<"), false)
+
+  const envelope = Model.parseBundleReport(JSON.stringify({
+    schema_version: 2,
+    ok: false,
+    command: "bundle",
+    error: { code: "IO_ERROR", message: "<img src=x>Disk full" }
+  }), 1)
+  assert.ok(envelope)
+  assert.equal(envelope.ok, false)
+  assert.equal(envelope.bundleWritten, false)
+  assert.equal(envelope.code, "IO_ERROR")
+  assert.equal(envelope.message.includes("<"), false)
+
+  assert.equal(Model.parseBundleReport("not json", 1), null)
+})
+
+// ---------------------------------------------------------------------------
+// 13. Phase 3 Strict Command & Arg Builders
+// ---------------------------------------------------------------------------
+
+test("Phase 3 strict command builders enforce allowlists, bounds, and reject injection", () => {
+  // buildSafeFixCommand (1-arg and 2-arg)
+  assert.deepEqual(
+    Array.from(Model.buildSafeFixCommand("REM_SET_CHARGE_TYPE_LONG_LIFE")),
+    ["prana", "fix", "--apply-safe", "--id", "REM_SET_CHARGE_TYPE_LONG_LIFE", "-y", "--json"]
+  )
+  assert.deepEqual(
+    Array.from(Model.buildSafeFixCommand("/usr/bin/prana", "rem.foo:bar-1")),
+    ["/usr/bin/prana", "fix", "--apply-safe", "--id", "rem.foo:bar-1", "-y", "--json"]
+  )
+  for (const badId of ["--all", "-y", "REM SPACE", "REM;id", "../etc", "", "A".repeat(65), null]) {
+    assert.equal(Model.buildSafeFixCommand("prana", badId), null)
+  }
+
+  // buildAudioCommand & buildAudioModeCommand (built-ins + allowlisted custom presets)
+  for (const builtin of ["music", "dynamic", "off"]) {
+    assert.deepEqual(
+      Array.from(Model.buildAudioCommand("prana", builtin)),
+      ["prana", "audio", "set", builtin, "--json"]
+    )
+    assert.deepEqual(
+      Array.from(Model.buildAudioModeCommand("prana", builtin)),
+      ["prana", "audio", "set", builtin, "--json"]
+    )
+  }
+  assert.deepEqual(
+    Array.from(Model.buildAudioCommand("music")),
+    ["prana", "audio", "set", "music", "--json"]
+  )
+  assert.deepEqual(
+    Array.from(Model.buildAudioCommand("prana", "studio-flat", ["studio-flat", "desk_eq.1"])),
+    ["prana", "audio", "set", "studio-flat", "--json"]
+  )
+  assert.deepEqual(
+    Array.from(Model.buildAudioModeCommand("prana", "desk_eq.1", ["studio-flat", "desk_eq.1"])),
+    ["prana", "audio", "set", "desk_eq.1", "--json"]
+  )
+  // Unlisted custom preset & malicious preset names must be rejected even if passed in allowlist
+  assert.equal(Model.buildAudioCommand("prana", "studio-flat"), null)
+  assert.equal(Model.buildAudioCommand("prana", "studio-flat", ["other-preset"]), null)
+  assert.equal(Model.buildAudioCommand("prana", "../escape", ["../escape"]), null)
+  assert.equal(Model.buildAudioCommand("prana", "-flag", ["-flag"]), null)
+  assert.equal(Model.buildAudioCommand("prana", ".hidden", [".hidden"]), null)
+  assert.equal(Model.buildAudioCommand("prana", "foo;id", ["foo;id"]), null)
+
+  // buildBtCodecCommand (all 8 codecs, display forms, optional numeric deviceId)
+  const codecCases = [
+    ["LDAC", "ldac"],
+    ["aptX HD", "aptx-hd"],
+    ["aptx_hd", "aptx-hd"],
+    ["aptX", "aptx"],
+    ["AAC", "aac"],
+    ["SBC-XQ", "sbc-xq"],
+    ["LC3", "lc3"],
+    ["SBC", "sbc"],
+    ["A2DP", "a2dp"]
+  ]
+  for (const [input, expected] of codecCases) {
+    assert.deepEqual(
+      Array.from(Model.buildBtCodecCommand("prana", input)),
+      ["prana", "audio", "bt", "codec", expected, "--json"]
+    )
+  }
+  assert.deepEqual(
+    Array.from(Model.buildBtCodecCommand("prana", "LDAC", 84)),
+    ["prana", "audio", "bt", "codec", "ldac", "--device", "84", "--json"]
+  )
+  assert.deepEqual(
+    Array.from(Model.buildBtCodecCommand("prana", "aptX HD", "84")),
+    ["prana", "audio", "bt", "codec", "aptx-hd", "--device", "84", "--json"]
+  )
+  assert.equal(Model.buildBtCodecCommand("prana", "mSBC"), null)
+  assert.equal(Model.buildBtCodecCommand("prana", "CVSD"), null)
+  assert.equal(Model.buildBtCodecCommand("prana", "ldac;id"), null)
+  for (const badDev of [-1, 1.5, NaN, Infinity, 4294967296, "--all", "-1", "84;id", {}]) {
+    assert.equal(Model.buildBtCodecCommand("prana", "ldac", badDev), null)
+  }
+
+  // buildDisplaySwitchCommand (1-arg and 2-arg)
+  for (const mode of ["ac", "battery", "auto"]) {
+    assert.deepEqual(
+      Array.from(Model.buildDisplaySwitchCommand(mode)),
+      ["prana", "display", "ac-switch", mode, "--json"]
+    )
+    assert.deepEqual(
+      Array.from(Model.buildDisplaySwitchCommand("/usr/bin/prana", mode)),
+      ["/usr/bin/prana", "display", "ac-switch", mode, "--json"]
+    )
+  }
+  for (const badMode of ["high", "ac;id", "--help", "", null]) {
+    assert.equal(Model.buildDisplaySwitchCommand("prana", badMode), null)
+  }
+
+  // buildBundleOutputPath & buildBundleCommand
+  const ts = Date.UTC(2026, 4, 15, 10, 30, 5)
+  const safePath = Model.buildBundleOutputPath("/home/alice/", ts)
+  assert.match(safePath, /^\/home\/alice\/prana-bundle-\d{8}-\d{6}$/)
+  for (const badHome of ["", "relative/dir", "/home/alice/../evil", "/home/a b", "/home/a;id"]) {
+    const fallbackPath = Model.buildBundleOutputPath(badHome, ts)
+    assert.match(fallbackPath, /^\/tmp\/prana-bundle-\d{8}-\d{6}$/)
+  }
+  assert.deepEqual(
+    Array.from(Model.buildBundleCommand("prana", "/home/alice/prana-bundle-20260515-103005")),
+    ["prana", "bundle", "--out", "/home/alice/prana-bundle-20260515-103005", "--json"]
+  )
+  for (const badOut of ["/", "", "relative/out", "/home/alice/../etc", "/tmp/has space", "/tmp/a;id"]) {
+    assert.equal(Model.buildBundleCommand("prana", badOut), null)
+  }
+
+  // buildPassportCommand
+  assert.deepEqual(
+    Array.from(Model.buildPassportCommand("/usr/bin/prana")),
+    ["/usr/bin/prana", "passport", "--markdown"]
+  )
+  assert.deepEqual(
+    Array.from(Model.buildPassportCommand("prana;id")),
+    ["prana", "passport", "--markdown"]
+  )
+
+  // buildWatchArgs
+  assert.deepEqual(Array.from(Model.buildWatchArgs(true, true)), ["watch", "--daemon"])
+  assert.deepEqual(Array.from(Model.buildWatchArgs(true, undefined)), ["watch", "--daemon"])
+  assert.deepEqual(Array.from(Model.buildWatchArgs(true, false)), ["watch"])
+  assert.deepEqual(Array.from(Model.buildWatchArgs(false, true)), ["watch"])
+  assert.deepEqual(Array.from(Model.buildWatchArgs(false, false)), ["watch"])
+
+  // buildQuickToolArgs (allowlisted 4 keys only, fresh array copy)
+  const fw1 = Model.buildQuickToolArgs("fw-check")
+  assert.deepEqual(Array.from(fw1), ["fw", "check"])
+  fw1.push("--mutated")
+  assert.deepEqual(Array.from(Model.buildQuickToolArgs("fw-check")), ["fw", "check"])
+  assert.deepEqual(Array.from(Model.buildQuickToolArgs("security")), ["security"])
+  assert.deepEqual(Array.from(Model.buildQuickToolArgs("history")), ["history"])
+  assert.deepEqual(Array.from(Model.buildQuickToolArgs("setup")), ["setup"])
+  for (const badTool of ["fix", "shell", "fw;id", "", null, "toString", "__proto__"]) {
+    assert.equal(Model.buildQuickToolArgs(badTool), null)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 14. Preview snapshots for all 8 modes
+// ---------------------------------------------------------------------------
+
+test("previewSnapshot returns well-formed snapshots for all 8 modes plus fallback", () => {
   const allModes = [
     "healthy",
     "dgpu-battery",
     "alert",
     "daemon-rich",
+    "triage-rich",
     "desktop-igpu",
     "loading",
     "error",
@@ -1390,6 +2308,24 @@ test("previewSnapshot returns well-formed snapshots for all 7 modes plus fallbac
   assert.ok(Array.isArray(daemonRich.scenes) && daemonRich.scenes.length > 0)
   assert.ok(daemonRich.policyStatus && daemonRich.policyStatus.loaded === true)
 
+  const triageRich = Model.previewSnapshot("triage-rich")
+  assert.ok(triageRich.doctor)
+  assert.equal(triageRich.daemonConnected, true)
+  assert.ok(triageRich.explain && Array.isArray(triageRich.explain.chains) && triageRich.explain.chains.length >= 2)
+  assert.equal(
+    triageRich.explain.chains.some((c) => c.remediations.some((r) => r.tier === "autonomous_safe" && r.canApplySafe === true)),
+    true
+  )
+  assert.equal(
+    triageRich.explain.chains.some((c) => c.remediations.some((r) => r.tier === "human_gated" && r.canApplySafe === false)),
+    true
+  )
+  assert.ok(triageRich.audioHealth && triageRich.audioHealth.btHfpStuckCount > 0)
+  assert.ok(triageRich.audioBt && triageRich.audioBt.hasStuckDevice === true && triageRich.audioBt.devices.length > 0)
+  assert.ok(triageRich.audioList && triageRich.audioList.presets.length >= 3 && triageRich.audioList.customPresets.length > 0)
+  assert.ok(triageRich.displayStatus && triageRich.displayStatus.hyprlandAvailable === true && triageRich.displayStatus.primary)
+  assert.equal(triageRich.displayStatus.anyDgpuWired, true)
+
   const desktopIgpu = Model.previewSnapshot("desktop-igpu")
   assert.ok(desktopIgpu.doctor)
   assert.equal(desktopIgpu.doctor.batteryCount, 0)
@@ -1408,7 +2344,7 @@ test("previewSnapshot returns well-formed snapshots for all 7 modes plus fallbac
 })
 
 // ---------------------------------------------------------------------------
-// 10. ShellIpc JSON snapshot (v2 legacy + v0.3.0 fields)
+// 15. ShellIpc JSON snapshot (v2 legacy + v0.3.0 fields)
 // ---------------------------------------------------------------------------
 
 test("buildIpcStateJson emits both legacy v2 fields and new v0.3.0 fields", () => {

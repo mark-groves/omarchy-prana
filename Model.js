@@ -14,6 +14,15 @@ var MAX_SCENES = 16
 var MAX_LEASES = 16
 var MAX_RING_SAMPLES = 60
 var MAX_POLICY_RULES = 32
+var MAX_CHAINS = 12
+var MAX_EVIDENCE = 8
+var MAX_REMEDIATIONS = 8
+var MAX_OBSERVABILITY_GAPS = 8
+var MAX_AUDIO_PRESETS = 12
+var MAX_BT_DEVICES = 6
+var MAX_BT_PROFILES = 12
+var MAX_DISPLAY_MONITORS = 8
+var MAX_DISPLAY_CONNECTORS = 12
 
 var STATUS_WRITABLE_KEY_MAP = {
   "conservation": "conservation_mode",
@@ -53,6 +62,25 @@ var ICON_POLICY = "\u{F07F5}"
 var ICON_EXTEND = "\u{F0415}"
 var ICON_COMMIT = "\u{F012C}"
 var ICON_REVERT = "\u{F054C}"
+var ICON_HEADPHONES = "\u{F02CB}"
+var ICON_HEADSET = "\u{F02CE}"
+var ICON_BLUETOOTH = "\u{F00AF}"
+var ICON_BLUETOOTH_AUDIO = "\u{F00B0}"
+var ICON_SPEAKER = "\u{F04C3}"
+var ICON_VOLUME_HIGH = "\u{F057E}"
+var ICON_MONITOR = "\u{F0379}"
+var ICON_TERMINAL = "\u{F07B7}"
+var ICON_BUNDLE = "\u{F03D7}"
+var ICON_COPY = "\u{F018F}"
+var ICON_SHIELD = "\u{F0565}"
+var ICON_HISTORY = "\u{F02DA}"
+var ICON_WRENCH = "\u{F05B7}"
+var ICON_CHIP = "\u{F061A}"
+var ICON_CHEVRON_DOWN = "\u{F0140}"
+var ICON_CHEVRON_UP = "\u{F0143}"
+var ICON_CHEVRON_RIGHT = "\u{F0142}"
+var ICON_CHEVRON_LEFT = "\u{F0141}"
+var ICON_TUNE = "\u{F062E}"
 
 var ALLOWED_PROFILES = {
   "low-power": true,
@@ -72,7 +100,45 @@ var PRESET_CYCLE_ORDER = ["quiet", "balanced", "performance"]
 
 var ALLOWED_AUDIO_MODES = {
   "music": true,
-  "dynamic": true
+  "dynamic": true,
+  "off": true
+}
+
+var ALLOWED_BT_CODECS = {
+  "ldac": true,
+  "aptx": true,
+  "aptx-hd": true,
+  "aac": true,
+  "sbc": true,
+  "sbc-xq": true,
+  "lc3": true,
+  "a2dp": true
+}
+
+var BT_CODEC_ORDER = ["ldac", "aptx-hd", "aptx", "aac", "sbc-xq", "lc3", "sbc", "a2dp"]
+
+var BT_CODEC_LABELS = {
+  "ldac": "LDAC",
+  "aptx-hd": "aptX HD",
+  "aptx": "aptX",
+  "aac": "AAC",
+  "sbc-xq": "SBC-XQ",
+  "lc3": "LC3",
+  "sbc": "SBC",
+  "a2dp": "A2DP"
+}
+
+var ALLOWED_DISPLAY_SWITCH_MODES = {
+  "ac": true,
+  "battery": true,
+  "auto": true
+}
+
+var ALLOWED_QUICK_TOOLS = {
+  "fw-check": ["fw", "check"],
+  "security": ["security"],
+  "history": ["history"],
+  "setup": ["setup"]
 }
 
 var ALLOWED_TOGGLES = {
@@ -249,6 +315,56 @@ function isValidSceneName(name) {
   if (name.length < 1 || name.length > 64) return false
   if (name === "." || name === "..") return false
   return /^[A-Za-z0-9._-]+$/.test(name)
+}
+
+function isValidRemediationId(id) {
+  if (typeof id !== "string") return false
+  if (id.length < 1 || id.length > 64) return false
+  if (id.charAt(0) === "-") return false
+  return /^[A-Za-z0-9._:-]+$/.test(id)
+}
+
+function isValidAudioPresetName(name) {
+  if (typeof name !== "string") return false
+  if (name.length < 1 || name.length > 64) return false
+  if (name === "." || name === "..") return false
+  if (name.charAt(0) === "-" || name.charAt(0) === ".") return false
+  if (name.indexOf("..") !== -1) return false
+  return /^[A-Za-z0-9._-]+$/.test(name)
+}
+
+function normalizeBtCodec(codec) {
+  if (typeof codec !== "string") return ""
+  if (/[\u0000-\u001F\u007F]/.test(codec)) return ""
+  var norm = codec.trim().toLowerCase().replace(/[\s_]+/g, "-")
+  if (norm === "aptxhd") norm = "aptx-hd"
+  if (norm === "sbcxq") norm = "sbc-xq"
+  return ALLOWED_BT_CODECS[norm] ? norm : ""
+}
+
+function parsePranaVersion(raw) {
+  if (typeof raw !== "string") return null
+  var clean = sanitizePlainText(raw, 64)
+  if (clean.length === 0) return null
+  var m = clean.match(/(?:^|\s)v?(\d+)\.(\d+)\.(\d+)(?:[-+][A-Za-z0-9._-]+)?(?:\s|$)/)
+  if (!m) return null
+  var major = parseInt(m[1], 10)
+  var minor = parseInt(m[2], 10)
+  var patch = parseInt(m[3], 10)
+  if (isNaN(major) || isNaN(minor) || isNaN(patch)) return null
+  return {
+    raw: clean,
+    major: major,
+    minor: minor,
+    patch: patch,
+    isV3: major > 0 || minor >= 3
+  }
+}
+
+function _asJsonObject(raw, maxBytes) {
+  if (typeof raw === "string") return safeJsonParse(raw, maxBytes)
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw
+  return null
 }
 
 function _cleanAbsoluteBaseDir(dir) {
@@ -704,6 +820,7 @@ function parseAudioStatus(raw) {
     activeMode: activeMode,
     availableModes: availableModes,
     backend: sanitizePlainText(data.backend_label || data.audio_backend || "", 32),
+    restartFree: data.restart_free === true,
     noSuspendInstalled: data.no_suspend_installed === true,
     quadAmpReady: data.quad_amp_ready === true,
     ready: data.ready === true && availableModes.length > 0
@@ -906,9 +1023,9 @@ function parseStatus(raw) {
 }
 
 // Parses structured v2 error JSON emitted on stdout by `prana ctl ... --json`,
-// `prana audio set ... --json`, or `prana profile apply ... --json`.
+// `prana audio set ... --json`, `prana profile apply ... --json`, or Phase 3 CLIs.
 function parseControlError(raw, exitCode) {
-  var data = safeJsonParse(raw)
+  var data = _asJsonObject(raw)
   if (!data || data.ok !== false || !data.error || typeof data.error !== "object") return null
   var code = sanitizePlainText(data.error.code || "", 48)
   var message = sanitizePlainText(data.error.message || "", 140)
@@ -1531,6 +1648,648 @@ function parseProfileApplyResult(raw, exitCode) {
 }
 
 // -----------------------------------------------------------------------------
+// Phase 3 Parsers (Triage / Explain / Fix / Audio v3 / Display / Bundle)
+// -----------------------------------------------------------------------------
+
+// Parses `prana explain --json` (schema_version: 2).
+function parseExplain(raw) {
+  var data = _asJsonObject(raw)
+  if (!data) return null
+  if (data.ok === false && data.error) return null
+  if (!Array.isArray(data.chains)) return null
+
+  var chains = []
+  for (var i = 0; i < data.chains.length && chains.length < MAX_CHAINS; i++) {
+    var c = data.chains[i]
+    if (!c || typeof c !== "object" || Array.isArray(c)) continue
+
+    var confRaw = finiteNumberOrNull(
+      c.confidence_pct !== undefined ? c.confidence_pct : c.confidence
+    )
+    var confidencePct = confRaw !== null
+      ? Math.max(0, Math.min(100, Math.round(confRaw)))
+      : 0
+
+    var evidence = []
+    if (Array.isArray(c.evidence)) {
+      for (var ei = 0; ei < c.evidence.length && evidence.length < MAX_EVIDENCE; ei++) {
+        var evLine = sanitizePlainText(c.evidence[ei], 160)
+        if (evLine.length > 0) evidence.push(evLine)
+      }
+    }
+
+    var remediations = []
+    if (Array.isArray(c.remediations)) {
+      for (var ri = 0; ri < c.remediations.length && remediations.length < MAX_REMEDIATIONS; ri++) {
+        var r = c.remediations[ri]
+        if (!r || typeof r !== "object" || Array.isArray(r)) continue
+        var remId = isValidRemediationId(r.id) ? r.id : ""
+        var tier = r.tier === "autonomous_safe"
+          ? "autonomous_safe"
+          : (r.tier === "human_gated" ? "human_gated" : "observe")
+        var remTitle = sanitizePlainText(r.title || r.summary || "", 120)
+        var remSummary = sanitizePlainText(r.summary || r.title || "", 160)
+        var argvStr = Array.isArray(r.argv) ? r.argv.join(" ") : ""
+        remediations.push({
+          id: remId,
+          tier: tier,
+          title: remTitle,
+          summary: remSummary,
+          requiresReboot: r.requires_reboot === true,
+          polkitReason: sanitizePlainText(r.polkit_reason || "", 160),
+          argvPreview: sanitizePlainText(argvStr, 160),
+          canApplySafe: tier === "autonomous_safe" && remId.length > 0
+        })
+      }
+    }
+
+    chains.push({
+      id: sanitizePlainText(c.id || "", 64),
+      title: sanitizePlainText(c.title || "", 120),
+      severity: c.severity === "fail" ? "fail" : "warn",
+      confidencePct: confidencePct,
+      summary: sanitizePlainText(c.summary || "", 200),
+      evidence: evidence,
+      remediations: remediations
+    })
+  }
+
+  var observabilityGaps = []
+  if (Array.isArray(data.observability_gaps)) {
+    for (var gi = 0; gi < data.observability_gaps.length && observabilityGaps.length < MAX_OBSERVABILITY_GAPS; gi++) {
+      var gap = sanitizePlainText(data.observability_gaps[gi], 160)
+      if (gap.length > 0) observabilityGaps.push(gap)
+    }
+  } else if (typeof data.observability_gap === "string") {
+    var singleGap = sanitizePlainText(data.observability_gap, 160)
+    if (singleGap.length > 0) observabilityGaps.push(singleGap)
+  }
+
+  return {
+    ok: data.ok === true,
+    root: sanitizePlainText(data.root || "", 160),
+    chains: chains,
+    observabilityGaps: observabilityGaps,
+    observabilityGap: observabilityGaps.length > 0 ? observabilityGaps[0] : ""
+  }
+}
+
+function _parseFixItems(rawList) {
+  var out = []
+  if (!Array.isArray(rawList)) return out
+  for (var i = 0; i < rawList.length && out.length < MAX_REMEDIATIONS; i++) {
+    var item = rawList[i]
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue
+    out.push({
+      id: isValidRemediationId(item.id) ? item.id : sanitizePlainText(item.id || "", 64),
+      chainId: sanitizePlainText(item.chain_id || "", 64),
+      tier: sanitizePlainText(item.tier || "", 24),
+      title: sanitizePlainText(item.title || "", 120),
+      status: sanitizePlainText(item.status || "", 32),
+      rolledBack: item.rolled_back === true,
+      polkitReason: sanitizePlainText(item.polkit_reason || "", 160),
+      detail: sanitizePlainText(item.detail || "", 160)
+    })
+  }
+  return out
+}
+
+// Parses `prana fix --apply-safe --id <id> -y --json`.
+function parseFixReport(raw, exitCode) {
+  var err = parseControlError(raw, exitCode)
+  if (err) {
+    return {
+      ok: false,
+      applySafe: false,
+      isErrorEnvelope: true,
+      code: err.code,
+      message: err.message,
+      detail: err.detail,
+      appliedCount: 0,
+      rolledBackCount: 0,
+      refusedCount: 0,
+      failedCount: 1,
+      unknownIds: [],
+      tier1Safe: [],
+      tier2HumanGated: [],
+      observe: [],
+      firstDetail: err.message
+    }
+  }
+  var data = _asJsonObject(raw)
+  if (
+    !data ||
+    typeof data.apply_safe !== "boolean" ||
+    (!Array.isArray(data.tier1_safe) && typeof data.applied_count !== "number")
+  ) {
+    return null
+  }
+
+  var tier1Safe = _parseFixItems(data.tier1_safe)
+  var tier2HumanGated = _parseFixItems(data.tier2_human_gated)
+  var observe = _parseFixItems(data.observe)
+
+  var unknownIds = []
+  if (Array.isArray(data.unknown_ids)) {
+    for (var ui = 0; ui < data.unknown_ids.length && unknownIds.length < MAX_REMEDIATIONS; ui++) {
+      var u = sanitizePlainText(data.unknown_ids[ui], 64)
+      if (u.length > 0) unknownIds.push(u)
+    }
+  }
+
+  var firstDetail = ""
+  for (var t1 = 0; t1 < tier1Safe.length; t1++) {
+    if (tier1Safe[t1].detail) {
+      firstDetail = tier1Safe[t1].detail
+      break
+    }
+  }
+  if (!firstDetail) {
+    for (var t2 = 0; t2 < tier2HumanGated.length; t2++) {
+      if (tier2HumanGated[t2].detail) {
+        firstDetail = tier2HumanGated[t2].detail
+        break
+      }
+    }
+  }
+
+  return {
+    ok: data.ok === true,
+    applySafe: data.apply_safe === true,
+    isErrorEnvelope: false,
+    code: "",
+    message: "",
+    detail: "",
+    appliedCount: nonNegInt(data.applied_count),
+    rolledBackCount: nonNegInt(data.rolled_back_count),
+    refusedCount: nonNegInt(data.refused_count),
+    failedCount: nonNegInt(data.failed_count),
+    unknownIds: unknownIds,
+    tier1Safe: tier1Safe,
+    tier2HumanGated: tier2HumanGated,
+    observe: observe,
+    firstDetail: firstDetail
+  }
+}
+
+// Parses `prana audio health --json` (valid JSON even when exit code is 1).
+function parseAudioHealth(raw) {
+  var data = _asJsonObject(raw)
+  if (!data) return null
+  if (data.ok === false && data.error) return null
+  if (typeof data.healthy !== "boolean") return null
+
+  var issues = []
+  if (Array.isArray(data.issues)) {
+    for (var i = 0; i < data.issues.length && issues.length < MAX_FINDINGS; i++) {
+      var line = sanitizePlainText(data.issues[i], 140)
+      if (line.length > 0) issues.push(line)
+    }
+  }
+
+  return {
+    healthy: data.healthy === true,
+    dummyOutputActive: data.dummy_output_active === true,
+    sinkCount: nonNegInt(data.sink_count),
+    sourceCount: nonNegInt(data.source_count),
+    totalXruns: nonNegInt(data.total_xruns),
+    totalErrors: nonNegInt(data.total_errors),
+    defaultSink: sanitizePlainText(data.default_sink || "", 120),
+    defaultSource: sanitizePlainText(data.default_source || "", 120),
+    clockRate: finiteNumberOrNull(data.default_clock_rate),
+    clockQuantum: finiteNumberOrNull(data.default_clock_quantum),
+    btDeviceCount: nonNegInt(data.bt_device_count),
+    btHfpStuckCount: nonNegInt(data.bt_hfp_stuck_count),
+    issues: issues
+  }
+}
+
+// Parses `prana audio bt --json`.
+function parseAudioBt(raw) {
+  var data = _asJsonObject(raw)
+  if (!data) return null
+  if (data.ok === false && data.error) return null
+  if (!Array.isArray(data.devices)) return null
+
+  var devices = []
+  var anyStuck = false
+  for (var i = 0; i < data.devices.length && devices.length < MAX_BT_DEVICES; i++) {
+    var d = data.devices[i]
+    if (!d || typeof d !== "object" || Array.isArray(d)) continue
+
+    var codecSet = {}
+    var rawProfiles = Array.isArray(d.available_profiles) ? d.available_profiles : []
+    var profileLimit = Math.min(rawProfiles.length, MAX_BT_PROFILES * 2)
+    for (var pi = 0; pi < profileLimit; pi++) {
+      var p = rawProfiles[pi]
+      if (!p || typeof p !== "object" || Array.isArray(p)) continue
+      if (p.available === false) continue
+      if (typeof p.name === "string" && /^headset-head-unit/i.test(p.name)) continue
+      var slug = normalizeBtCodec(typeof p.codec === "string" ? p.codec : "")
+      if (slug) codecSet[slug] = true
+    }
+
+    var availableCodecs = []
+    var availableCodecOptions = []
+    for (var oi = 0; oi < BT_CODEC_ORDER.length; oi++) {
+      var cSlug = BT_CODEC_ORDER[oi]
+      if (codecSet[cSlug]) {
+        availableCodecs.push(cSlug)
+        availableCodecOptions.push({
+          value: cSlug,
+          label: BT_CODEC_LABELS[cSlug]
+        })
+      }
+    }
+
+    var deviceName = sanitizePlainText(d.device_name || "", 120)
+    var description = sanitizePlainText(d.description || d.device_name || "", 120)
+    var activeCodec = sanitizePlainText(d.active_codec || "", 32)
+    var activeCodecSlug = normalizeBtCodec(typeof d.active_codec === "string" ? d.active_codec : "")
+    var stuck = d.hfp_stuck_warning === true
+    if (stuck) anyStuck = true
+
+    devices.push({
+      deviceId: nonNegInt(d.device_id),
+      deviceName: deviceName,
+      description: description,
+      nodeName: sanitizePlainText(d.node_name || "", 120),
+      activeProfile: sanitizePlainText(d.active_profile || "", 80),
+      activeCodec: activeCodec,
+      activeCodecSlug: activeCodecSlug,
+      hfpStuckWarning: stuck,
+      availableCodecs: availableCodecs,
+      availableCodecOptions: availableCodecOptions,
+      bestA2dpCodec: availableCodecs.length > 0 ? availableCodecs[0] : "a2dp"
+    })
+  }
+
+  var hfpStuckCount = nonNegInt(data.hfp_stuck_count)
+  return {
+    hfpStuckCount: hfpStuckCount,
+    hasStuckDevice: hfpStuckCount > 0 || anyStuck,
+    devices: devices
+  }
+}
+
+// Parses `prana audio bt codec ... --json` (ErrorEnvelope or BtCodecReport).
+function parseAudioBtCodecReport(raw, exitCode) {
+  var err = parseControlError(raw, exitCode)
+  if (err) {
+    return {
+      ok: false,
+      verified: false,
+      applied: false,
+      dryRun: false,
+      deviceId: 0,
+      description: "",
+      requestedCodec: "",
+      activeCodec: "",
+      targetCodec: "",
+      code: err.code,
+      message: err.message,
+      note: err.detail
+    }
+  }
+  var data = _asJsonObject(raw)
+  if (
+    !data ||
+    (typeof data.ok !== "boolean" && typeof data.applied !== "boolean" && typeof data.verified !== "boolean")
+  ) {
+    return null
+  }
+  return {
+    ok: typeof data.ok === "boolean" ? data.ok === true : (data.applied === true || data.verified === true),
+    verified: data.verified === true,
+    applied: data.applied === true,
+    dryRun: data.dry_run === true,
+    deviceId: nonNegInt(data.device_id),
+    description: sanitizePlainText(data.description || data.device_name || "", 120),
+    requestedCodec: sanitizePlainText(data.requested_codec || "", 32),
+    activeCodec: sanitizePlainText(data.active_codec || "", 32),
+    targetCodec: sanitizePlainText(data.target_codec || data.requested_codec || "", 32),
+    code: sanitizePlainText(data.code || "", 48),
+    message: sanitizePlainText(data.message || data.error || "", 140),
+    note: sanitizePlainText(data.note || "", 140)
+  }
+}
+
+// Parses `prana audio list --json`.
+function parseAudioList(raw) {
+  var data = _asJsonObject(raw)
+  if (!data) return null
+  if (data.ok === false && data.error) return null
+  if (!Array.isArray(data.presets)) return null
+
+  var presets = []
+  var availableModes = []
+  var customPresets = []
+  var seen = {}
+
+  for (var i = 0; i < data.presets.length && presets.length < MAX_AUDIO_PRESETS; i++) {
+    var p = data.presets[i]
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue
+    var name = p.name
+    if (typeof name !== "string") continue
+    var accepted = name === "music" || name === "dynamic" || name === "off" || isValidAudioPresetName(name)
+    if (!accepted || seen[name]) continue
+    seen[name] = true
+
+    var kind = p.kind === "dolby" || p.kind === "user" || p.kind === "bypass"
+      ? p.kind
+      : (name === "off" ? "bypass" : ((name === "music" || name === "dynamic") ? "dolby" : "user"))
+    var label = sanitizePlainText(p.label || humanizeToken(name), 48) || humanizeToken(name)
+
+    presets.push({
+      name: name,
+      label: label,
+      kind: kind,
+      active: p.active === true
+    })
+    availableModes.push(name)
+    if (kind === "user" && !ALLOWED_AUDIO_MODES[name]) {
+      customPresets.push(name)
+    }
+  }
+
+  var rawActive = typeof data.active === "string"
+    ? data.active
+    : (typeof data.active_mode === "string" ? data.active_mode : "")
+  var active = rawActive === "mixed" || seen[rawActive] ? rawActive : ""
+
+  return {
+    active: active,
+    presets: presets,
+    availableModes: availableModes,
+    customPresets: customPresets,
+    filterUnit: sanitizePlainText(data.filter_unit || "", 80),
+    restartFree: data.restart_free === true
+  }
+}
+
+// Parses `prana display status --json`.
+function parseDisplayStatus(raw) {
+  var data = _asJsonObject(raw)
+  if (!data) return null
+  if (data.ok === false && data.error) return null
+  if (typeof data.compositor !== "string") return null
+  if (!Array.isArray(data.monitors) && !Array.isArray(data.connectors)) return null
+
+  var connectorList = []
+  var connectorByPort = {}
+  var dgpuWiredOutputs = []
+  var dgpuSeen = {}
+
+  function addDgpuOutput(port) {
+    if (port && !dgpuSeen[port]) {
+      dgpuSeen[port] = true
+      dgpuWiredOutputs.push(port)
+    }
+  }
+
+  if (Array.isArray(data.connectors)) {
+    for (var ci = 0; ci < data.connectors.length && connectorList.length < MAX_DISPLAY_CONNECTORS; ci++) {
+      var c = data.connectors[ci]
+      if (!c || typeof c !== "object" || Array.isArray(c)) continue
+      var portName = sanitizePlainText(c.port_name || c.name || "", 32)
+      if (!portName) continue
+      var isInternal = typeof c.is_internal === "boolean"
+        ? c.is_internal
+        : /^(eDP|LVDS|DSI)/i.test(portName)
+      var connObj = {
+        portName: portName,
+        status: sanitizePlainText(c.status || "", 24),
+        enabled: c.enabled === true,
+        isInternal: isInternal,
+        gpuDriver: sanitizePlainText(c.gpu_driver || "", 32),
+        gpuIsDgpu: c.gpu_is_dgpu === true,
+        vrrMinHz: finiteNumberOrNull(c.vrr_min_hz),
+        vrrMaxHz: finiteNumberOrNull(c.vrr_max_hz),
+        hdrStaticMetadataPresent: c.hdr_static_metadata_present === true,
+        displayName: sanitizePlainText(c.display_name || "", 64),
+        preferredTiming: c.preferred_timing && typeof c.preferred_timing === "object" ? c.preferred_timing : null
+      }
+      connectorList.push(connObj)
+      connectorByPort[portName] = connObj
+      if (connObj.gpuIsDgpu && (connObj.status === "connected" || connObj.enabled)) {
+        addDgpuOutput(portName)
+      }
+    }
+  }
+
+  var monitors = []
+  if (Array.isArray(data.monitors)) {
+    for (var mi = 0; mi < data.monitors.length && monitors.length < MAX_DISPLAY_MONITORS; mi++) {
+      var m = data.monitors[mi]
+      if (!m || typeof m !== "object" || Array.isArray(m)) continue
+      var name = sanitizePlainText(m.name || m.port_name || "", 32)
+      if (!name) continue
+      var conn = Object.prototype.hasOwnProperty.call(connectorByPort, name) ? connectorByPort[name] : null
+      var monInternal = conn
+        ? conn.isInternal
+        : (typeof m.is_internal === "boolean" ? m.is_internal : /^(eDP|LVDS|DSI)/i.test(name))
+      var disabled = m.disabled === true
+      var dgpuWired = (conn && conn.gpuIsDgpu === true) || m.gpu_is_dgpu === true
+      var gpuDriver = (conn && conn.gpuDriver) || sanitizePlainText(m.gpu_driver || "", 32)
+
+      var pref = conn ? conn.preferredTiming : null
+      var width = nonNegInt(m.width || (pref ? pref.width : 0))
+      var height = nonNegInt(m.height || (pref ? pref.height : 0))
+      var hzX100 = finiteNumberOrNull(m.refresh_hz_x100)
+      if (hzX100 === null && pref) hzX100 = finiteNumberOrNull(pref.refresh_hz_x100)
+      var refreshHz = hzX100 !== null
+        ? hzX100 / 100.0
+        : finiteNumberOrNull(m.refresh_hz)
+      var refreshHzRounded = refreshHz !== null ? Math.round(refreshHz) : null
+
+      var scale = ""
+      if (m.scale !== undefined && m.scale !== null && m.scale !== "") {
+        scale = sanitizePlainText(String(m.scale), 16)
+      } else if (finiteNumberOrNull(m.scale_x100) !== null) {
+        scale = sanitizePlainText(String(m.scale_x100 / 100.0), 16)
+      }
+
+      var vrrActive = m.vrr === true || m.vrr_active === true || (typeof m.vrr === "number" && m.vrr > 0)
+      var vrrMinHz = conn && conn.vrrMinHz !== null ? conn.vrrMinHz : finiteNumberOrNull(m.vrr_min_hz)
+      var vrrMaxHz = conn && conn.vrrMaxHz !== null ? conn.vrrMaxHz : finiteNumberOrNull(m.vrr_max_hz)
+      var vrrSupported = m.vrr_supported === true || vrrActive || (vrrMaxHz !== null && vrrMaxHz > 0)
+      var hdrSupported = (conn && conn.hdrStaticMetadataPresent === true) ||
+        m.hdr_supported === true ||
+        m.hdr_static_metadata_present === true
+      var displayName = sanitizePlainText(
+        m.description || m.display_name || (conn ? conn.displayName : "") || name,
+        64
+      )
+
+      if (dgpuWired && !disabled) addDgpuOutput(name)
+
+      monitors.push({
+        name: name,
+        displayName: displayName,
+        isInternal: monInternal,
+        disabled: disabled,
+        focused: m.focused === true,
+        width: width,
+        height: height,
+        refreshHz: refreshHz,
+        refreshHzRounded: refreshHzRounded,
+        scale: scale,
+        vrrActive: vrrActive,
+        vrrSupported: vrrSupported,
+        vrrMinHz: vrrMinHz,
+        vrrMaxHz: vrrMaxHz,
+        hdrSupported: hdrSupported,
+        dgpuWired: dgpuWired,
+        gpuDriver: gpuDriver
+      })
+    }
+  }
+
+  var primary = null
+  for (var p1 = 0; p1 < monitors.length; p1++) {
+    if (!monitors[p1].disabled && monitors[p1].isInternal) {
+      primary = monitors[p1]
+      break
+    }
+  }
+  if (!primary) {
+    for (var p2 = 0; p2 < monitors.length; p2++) {
+      if (!monitors[p2].disabled) {
+        primary = monitors[p2]
+        break
+      }
+    }
+  }
+  if (!primary) {
+    for (var p3 = 0; p3 < connectorList.length; p3++) {
+      var ic = connectorList[p3]
+      if (ic.isInternal && (ic.status === "connected" || ic.enabled)) {
+        var ipref = ic.preferredTiming
+        var iHzX100 = ipref ? finiteNumberOrNull(ipref.refresh_hz_x100) : null
+        var iHz = iHzX100 !== null ? iHzX100 / 100.0 : null
+        primary = {
+          name: ic.portName,
+          displayName: ic.displayName || ic.portName,
+          isInternal: true,
+          disabled: false,
+          focused: false,
+          width: nonNegInt(ipref ? ipref.width : 0),
+          height: nonNegInt(ipref ? ipref.height : 0),
+          refreshHz: iHz,
+          refreshHzRounded: iHz !== null ? Math.round(iHz) : null,
+          scale: "",
+          vrrActive: false,
+          vrrSupported: ic.vrrMaxHz !== null && ic.vrrMaxHz > 0,
+          vrrMinHz: ic.vrrMinHz,
+          vrrMaxHz: ic.vrrMaxHz,
+          hdrSupported: ic.hdrStaticMetadataPresent,
+          dgpuWired: ic.gpuIsDgpu,
+          gpuDriver: ic.gpuDriver
+        }
+        break
+      }
+    }
+  }
+
+  return {
+    compositor: sanitizePlainText(data.compositor, 32),
+    hyprlandAvailable: data.compositor === "hyprland",
+    compositorError: sanitizePlainText(data.compositor_error || "", 140),
+    monitors: monitors,
+    primary: primary,
+    anyDgpuWired: dgpuWiredOutputs.length > 0,
+    dgpuWiredOutputs: dgpuWiredOutputs,
+    hasOutputs: monitors.length > 0 || primary !== null
+  }
+}
+
+// Parses `prana display ac-switch ... --json` (ErrorEnvelope or DisplayAcSwitchReport).
+function parseDisplayAcSwitchReport(raw, exitCode) {
+  var err = parseControlError(raw, exitCode)
+  if (err) {
+    return {
+      ok: false,
+      applied: false,
+      skippedReason: "",
+      requestedMode: "",
+      resolvedMode: "",
+      output: "",
+      targetMode: "",
+      targetHz: null,
+      targetVrr: null,
+      code: err.code,
+      message: err.message
+    }
+  }
+  var data = _asJsonObject(raw)
+  if (
+    !data ||
+    (typeof data.ok !== "boolean" && typeof data.applied !== "boolean" && typeof data.requested_mode !== "string")
+  ) {
+    return null
+  }
+  return {
+    ok: typeof data.ok === "boolean" ? data.ok === true : (data.applied === true || !data.error),
+    applied: data.applied === true,
+    skippedReason: sanitizePlainText(data.skipped_reason || "", 140),
+    requestedMode: sanitizePlainText(data.requested_mode || "", 24),
+    resolvedMode: sanitizePlainText(data.resolved_mode || "", 24),
+    output: sanitizePlainText(data.output || "", 32),
+    targetMode: sanitizePlainText(data.target_mode || "", 48),
+    targetHz: finiteNumberOrNull(data.target_hz),
+    targetVrr: typeof data.target_vrr === "boolean" ? (data.target_vrr ? 1 : 0) : finiteNumberOrNull(data.target_vrr),
+    code: sanitizePlainText(data.code || "", 48),
+    message: sanitizePlainText(data.message || data.error || "", 140)
+  }
+}
+
+// Parses `prana bundle --out <dir> --json` (ErrorEnvelope or BundleReport).
+function parseBundleReport(raw, exitCode) {
+  var err = parseControlError(raw, exitCode)
+  if (err) {
+    return {
+      ok: false,
+      bundleWritten: false,
+      outDir: "",
+      files: [],
+      fileCount: 0,
+      issueCount: 0,
+      chainCount: 0,
+      remediationCount: 0,
+      redactionPolicy: "",
+      code: err.code,
+      message: err.message
+    }
+  }
+  var data = _asJsonObject(raw)
+  if (!data || (typeof data.out_dir !== "string" && !Array.isArray(data.files))) return null
+
+  var outDir = sanitizePlainText(data.out_dir || "", 240)
+  var files = []
+  if (Array.isArray(data.files)) {
+    for (var i = 0; i < data.files.length && files.length < 64; i++) {
+      var f = sanitizePlainText(data.files[i], 120)
+      if (f.length > 0) files.push(f)
+    }
+  }
+  var fileCount = typeof data.file_count === "number" ? nonNegInt(data.file_count) : files.length
+
+  return {
+    ok: data.ok === true,
+    bundleWritten: outDir.length > 0,
+    outDir: outDir,
+    files: files,
+    fileCount: fileCount,
+    issueCount: nonNegInt(data.issue_count),
+    chainCount: nonNegInt(data.chain_count),
+    remediationCount: nonNegInt(data.remediation_count),
+    redactionPolicy: sanitizePlainText(data.redaction_policy || "", 80),
+    code: "",
+    message: sanitizePlainText(data.message || "", 140)
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Strict CLI & Daemon RPC Builders
 // -----------------------------------------------------------------------------
 
@@ -1552,10 +2311,118 @@ function buildPresetCommand(binary, preset) {
   return [bin, "ctl", "preset", preset, "--json"]
 }
 
-function buildAudioModeCommand(binary, mode) {
-  var bin = resolveBinary(binary)
-  if (!ALLOWED_AUDIO_MODES[mode]) return null
-  return [bin, "audio", "set", mode, "--json"]
+function buildAudioCommand(binary, mode, allowedCustomPresets) {
+  var binArg = binary
+  var modeArg = mode
+  var customArg = allowedCustomPresets
+  if (arguments.length === 1) {
+    modeArg = binary
+    binArg = "prana"
+    customArg = null
+  }
+  if (typeof modeArg !== "string") return null
+  var allowed = false
+  if (ALLOWED_AUDIO_MODES[modeArg]) {
+    allowed = true
+  } else if (isValidAudioPresetName(modeArg) && Array.isArray(customArg)) {
+    for (var i = 0; i < customArg.length; i++) {
+      if (customArg[i] === modeArg) {
+        allowed = true
+        break
+      }
+    }
+  }
+  if (!allowed) return null
+  return [resolveBinary(binArg), "audio", "set", modeArg, "--json"]
+}
+
+function buildAudioModeCommand(binary, mode, allowedCustomPresets) {
+  return buildAudioCommand(binary, mode, allowedCustomPresets)
+}
+
+function buildSafeFixCommand(binary, remId) {
+  var binArg = binary
+  var idArg = remId
+  if (arguments.length === 1) {
+    idArg = binary
+    binArg = "prana"
+  }
+  if (!isValidRemediationId(idArg)) return null
+  return [resolveBinary(binArg), "fix", "--apply-safe", "--id", idArg, "-y", "--json"]
+}
+
+function buildBtCodecCommand(binary, codec, deviceId) {
+  var cleanCodec = normalizeBtCodec(codec)
+  if (!cleanCodec) return null
+  var argv = [resolveBinary(binary), "audio", "bt", "codec", cleanCodec]
+  if (deviceId !== undefined && deviceId !== null && deviceId !== "") {
+    var devId = -1
+    if (typeof deviceId === "number") {
+      if (!isFinite(deviceId) || Math.floor(deviceId) !== deviceId) return null
+      devId = deviceId
+    } else if (typeof deviceId === "string") {
+      if (!/^\d+$/.test(deviceId)) return null
+      devId = Number(deviceId)
+    } else {
+      return null
+    }
+    if (!isFinite(devId) || devId < 0 || devId > 4294967295) return null
+    argv.push("--device", String(devId))
+  }
+  argv.push("--json")
+  return argv
+}
+
+function buildDisplaySwitchCommand(binary, mode) {
+  var binArg = binary
+  var modeArg = mode
+  if (arguments.length === 1) {
+    modeArg = binary
+    binArg = "prana"
+  }
+  if (typeof modeArg !== "string" || !ALLOWED_DISPLAY_SWITCH_MODES[modeArg]) return null
+  return [resolveBinary(binArg), "display", "ac-switch", modeArg, "--json"]
+}
+
+function _pad2(n) {
+  return n < 10 ? "0" + String(n) : String(n)
+}
+
+function buildBundleOutputPath(homeDir, nowMs) {
+  var base = _cleanAbsoluteBaseDir(homeDir)
+  if (!base || /[\s;&|`$"'\\]/.test(base)) base = "/tmp"
+  var ts = typeof nowMs === "number" && isFinite(nowMs) ? nowMs : Date.now()
+  var d = new Date(ts)
+  var stamp = String(d.getFullYear()) +
+    _pad2(d.getMonth() + 1) +
+    _pad2(d.getDate()) + "-" +
+    _pad2(d.getHours()) +
+    _pad2(d.getMinutes()) +
+    _pad2(d.getSeconds())
+  return base + "/prana-bundle-" + stamp
+}
+
+function buildBundleCommand(binary, outDir) {
+  var cleanDir = _cleanAbsoluteBaseDir(outDir)
+  if (!cleanDir || cleanDir === "/" || /[\s;&|`$"'\\]/.test(cleanDir)) return null
+  return [resolveBinary(binary), "bundle", "--out", cleanDir, "--json"]
+}
+
+function buildPassportCommand(binary) {
+  return [resolveBinary(binary), "passport", "--markdown"]
+}
+
+function buildWatchArgs(daemonConnected, supportsV3) {
+  return (daemonConnected === true && supportsV3 !== false)
+    ? ["watch", "--daemon"]
+    : ["watch"]
+}
+
+function buildQuickToolArgs(toolKey) {
+  if (typeof toolKey !== "string" || !Object.prototype.hasOwnProperty.call(ALLOWED_QUICK_TOOLS, toolKey)) {
+    return null
+  }
+  return ALLOWED_QUICK_TOOLS[toolKey].slice()
 }
 
 function buildKbdCommand(binary, level, maxLevel) {
@@ -1834,6 +2701,11 @@ function previewSnapshot(mode) {
       leases: [],
       policyStatus: null,
       scenes: [],
+      explain: null,
+      audioHealth: null,
+      audioBt: null,
+      audioList: null,
+      displayStatus: null,
       refMonotonicNs: 0,
       refWallMs: 0
     }
@@ -1852,6 +2724,11 @@ function previewSnapshot(mode) {
       leases: [],
       policyStatus: null,
       scenes: [],
+      explain: null,
+      audioHealth: null,
+      audioBt: null,
+      audioList: null,
+      displayStatus: null,
       refMonotonicNs: 0,
       refWallMs: 0
     }
@@ -1919,6 +2796,7 @@ function previewSnapshot(mode) {
         activeMode: "",
         availableModes: [],
         backend: "generic_pipewire",
+        restartFree: false,
         noSuspendInstalled: false,
         quadAmpReady: false,
         ready: false
@@ -1942,8 +2820,411 @@ function previewSnapshot(mode) {
       leases: [],
       policyStatus: null,
       scenes: [],
+      explain: null,
+      audioHealth: null,
+      audioBt: null,
+      audioList: null,
+      displayStatus: null,
       refMonotonicNs: 0,
       refWallMs: 0
+    }
+  }
+  if (mode === "triage-rich") {
+    var triageMonoNs = 1000000000000
+    var triageWallMs = Date.now()
+    var primaryMon = {
+      name: "eDP-1",
+      displayName: "LEN160-3.2K",
+      isInternal: true,
+      disabled: false,
+      focused: true,
+      width: 3200,
+      height: 2000,
+      refreshHz: 165,
+      refreshHzRounded: 165,
+      scale: "2",
+      vrrActive: true,
+      vrrSupported: true,
+      vrrMinHz: 48,
+      vrrMaxHz: 165,
+      hdrSupported: true,
+      dgpuWired: false,
+      gpuDriver: "i915"
+    }
+    return {
+      doctor: {
+        model: "Yoga Pro 9 16IMH9",
+        bios: "NKCN35WW",
+        batteryCount: 1,
+        batteryName: "BAT0",
+        dgpuPresent: true,
+        acOnline: false,
+        discharging: true,
+        batCapacity: 74,
+        batHealthX10: 938,
+        batPowerUw: 19800000,
+        batStatus: "Discharging",
+        chargeType: "Fast",
+        chargeStartThreshold: 40,
+        chargeEndThreshold: 80,
+        usbPdPowerUw: null,
+        usbPdNegotiatedMaxUw: null,
+        usbPdUnderpowered: false,
+        daemonRunning: true,
+        daemonActiveLeases: 2,
+        pkgTempMc: 76000,
+        effectivePl1Uw: 28000000,
+        thermaldClamp: false,
+        ppdProfile: "balanced",
+        ppdDrift: false,
+        fan1Rpm: 2800,
+        fan2Rpm: 2700,
+        profile: "balanced",
+        dgpuStatus: "active",
+        okCount: 13,
+        warnCount: 2,
+        failCount: 0,
+        needsRootCount: 1,
+        findings: [
+          {
+            id: "BAT_RAPID_CHARGE",
+            severity: "warn",
+            category: "battery",
+            title: "Rapid Charge active on battery",
+            detail: "charge_type=Fast while discharging at 19.8 W",
+            hint: "Switch charge_type to Long_Life to reduce thermal wear"
+          },
+          {
+            id: "GPU_DGPU_ACTIVE_ON_BAT",
+            severity: "warn",
+            category: "gpu",
+            title: "dGPU active while discharging",
+            detail: "2 clients visible; 12 root PIDs unreadable",
+            hint: "Close dGPU-bound apps or disconnect dGPU-wired DP-1"
+          }
+        ]
+      },
+      ctl: {
+        isTargetModel: true,
+        conservation: true,
+        camera: true,
+        fnLock: false,
+        usbCharging: true,
+        profile: "balanced",
+        profileChoices: ["low-power", "balanced", "performance"],
+        activePreset: "balanced",
+        presetChoices: ["quiet", "balanced", "performance"],
+        supportsPresets: true,
+        eppSummary: "balance_performance",
+        kbdBrightness: 1,
+        kbdMaxBrightness: 2,
+        chargeStartThreshold: 40,
+        chargeEndThreshold: 80,
+        writable: {
+          conservation_mode: true,
+          camera_power: true,
+          fn_lock: true,
+          usb_charging: true,
+          platform_profile: true,
+          cpu_epp: true,
+          kbd_backlight: true,
+          charge_type: false,
+          charge_control_start_threshold: true,
+          charge_control_end_threshold: true
+        },
+        anyWritable: true
+      },
+      audio: {
+        activeMode: "music",
+        availableModes: ["music", "dynamic", "studio-flat", "off"],
+        backend: "lenovo_yoga_dsp",
+        restartFree: true,
+        noSuspendInstalled: true,
+        quadAmpReady: true,
+        ready: true
+      },
+      gpu: {
+        present: true,
+        dgpuPresent: true,
+        dgpuStatus: "active",
+        powerControl: "auto",
+        unreadablePids: 12,
+        observabilityGap: "12 root-owned PIDs unreadable without root",
+        clients: [
+          { pid: 1573, comm: "Hyprland", deviceCount: 3 },
+          { pid: 4120, comm: "blender", deviceCount: 2 }
+        ],
+        totalClients: 2,
+        overflowCount: 0,
+        clientsHydrated: true
+      },
+      initialLoading: false,
+      errorKey: "",
+      daemonConnected: true,
+      ringSamples: _buildDaemonRichRingSamples(triageMonoNs),
+      wakeBursts: [
+        {
+          sampleIndex: 19,
+          monotonicNs: triageMonoNs - 18000000000,
+          deltaActiveMs: 1600,
+          clients: ["blender(4120)"]
+        }
+      ],
+      scenes: [
+        {
+          name: "travel",
+          label: "Travel",
+          description: "Battery endurance on the go: quiet preset, 60 Hz, VRR off",
+          source: "builtin",
+          overridesBuiltin: false,
+          preset: "quiet",
+          displayHz: 60,
+          vrr: 0,
+          brightnessPct: 40,
+          kbdLevel: 0,
+          audioMode: "",
+          conservation: null,
+          chargeStartThreshold: null,
+          chargeEndThreshold: null,
+          isSysfsOnly: false,
+          hasSysfsTarget: true,
+          supportsTtl: false
+        },
+        {
+          name: "docked",
+          label: "Docked",
+          description: "Desk AC workflow: balanced preset, 120 Hz, VRR on, conservation enabled",
+          source: "builtin",
+          overridesBuiltin: false,
+          preset: "balanced",
+          displayHz: 120,
+          vrr: 1,
+          brightnessPct: 75,
+          kbdLevel: 1,
+          audioMode: "",
+          conservation: true,
+          chargeStartThreshold: null,
+          chargeEndThreshold: null,
+          isSysfsOnly: false,
+          hasSysfsTarget: true,
+          supportsTtl: false
+        },
+        {
+          name: "studio",
+          label: "Studio",
+          description: "Creative and music listening: balanced preset, 120 Hz, music audio mode",
+          source: "builtin",
+          overridesBuiltin: false,
+          preset: "balanced",
+          displayHz: 120,
+          vrr: 0,
+          brightnessPct: 70,
+          kbdLevel: 1,
+          audioMode: "music",
+          conservation: null,
+          chargeStartThreshold: null,
+          chargeEndThreshold: null,
+          isSysfsOnly: false,
+          hasSysfsTarget: true,
+          supportsTtl: false
+        },
+        {
+          name: "focus-boost",
+          label: "Focus Boost",
+          description: "Temporary performance boost with keyboard backlight on",
+          source: "config",
+          overridesBuiltin: false,
+          preset: "performance",
+          displayHz: null,
+          vrr: null,
+          brightnessPct: null,
+          kbdLevel: 2,
+          audioMode: "",
+          conservation: true,
+          chargeStartThreshold: null,
+          chargeEndThreshold: null,
+          isSysfsOnly: true,
+          hasSysfsTarget: true,
+          supportsTtl: true
+        }
+      ],
+      leases: [
+        {
+          id: 1,
+          knob: "preset",
+          previous: "quiet",
+          applied: "balanced",
+          createdAtNs: 900000000000,
+          expiresAtNs: 2700000000000,
+          owner: "manual",
+          policyRule: "",
+          conditionHeld: false
+        },
+        {
+          id: 2,
+          knob: "conservation_mode",
+          previous: "off",
+          applied: "on",
+          createdAtNs: 800000000000,
+          expiresAtNs: 4600000000000,
+          owner: "policy",
+          policyRule: "ac-preserve-battery",
+          conditionHeld: true
+        }
+      ],
+      policyStatus: {
+        policyPath: "/home/user/.config/prana/policy.json",
+        loaded: true,
+        loadError: "",
+        ruleCount: 2,
+        rules: [
+          {
+            id: "ac-preserve-battery",
+            enabled: true,
+            description: "Enable conservation mode when AC is connected above 70%",
+            actionKind: "lease",
+            currentlyMatched: true,
+            activeLeaseId: 2,
+            yieldedToManual: false
+          },
+          {
+            id: "battery-quiet-preset",
+            enabled: true,
+            description: "Switch to quiet preset when discharging on battery",
+            actionKind: "lease",
+            currentlyMatched: true,
+            activeLeaseId: null,
+            yieldedToManual: true
+          }
+        ]
+      },
+      explain: {
+        ok: true,
+        root: "Rapid charge policy and dGPU-wired wake chains active on battery",
+        chains: [
+          {
+            id: "BAT_RAPID_CHARGE",
+            title: "Rapid Charge enabled while running warm",
+            severity: "warn",
+            confidencePct: 92,
+            summary: "Fast charge accelerates battery cell aging during sustained 76 °C thermal loads.",
+            evidence: [
+              "BAT0 charge_type=Fast at 74% capacity",
+              "CPU package temperature 76 °C while discharging at 19.8 W"
+            ],
+            remediations: [
+              {
+                id: "REM_SET_CHARGE_TYPE_LONG_LIFE",
+                tier: "autonomous_safe",
+                title: "Switch charge type to Long Life",
+                summary: "Sets charge_type=Long_Life via verified safe remediation.",
+                requiresReboot: false,
+                polkitReason: "",
+                argvPreview: "prana ctl charge-type Long_Life --json",
+                canApplySafe: true
+              }
+            ]
+          },
+          {
+            id: "GPU_DISPLAY_WIRED_WAKE",
+            title: "dGPU wake chain driven by DP-1 and active clients",
+            severity: "warn",
+            confidencePct: 86,
+            summary: "DisplayPort DP-1 is wired directly to the dGPU while Hyprland and blender hold DRM handles.",
+            evidence: [
+              "DP-1 wired to nvidia_drm prevents D3cold suspend",
+              "Active dGPU clients: Hyprland (pid 1573), blender (pid 4120)"
+            ],
+            remediations: [
+              {
+                id: "REM_ROOT_GPU_CLIENTS",
+                tier: "human_gated",
+                title: "Inspect root-owned dGPU clients",
+                summary: "Elevate with sudo to reveal processes owned by root holding /dev/nvidia*.",
+                requiresReboot: false,
+                polkitReason: "Cross-UID /proc/<pid>/fd inspection requires root privileges.",
+                argvPreview: "sudo prana gpu clients",
+                canApplySafe: false
+              },
+              {
+                id: "REM_LIST_GPU_CLIENTS",
+                tier: "observe",
+                title: "List user-visible dGPU clients",
+                summary: "Read-only query of processes using /dev/nvidia*.",
+                requiresReboot: false,
+                polkitReason: "",
+                argvPreview: "prana gpu clients --json",
+                canApplySafe: false
+              }
+            ]
+          }
+        ],
+        observabilityGaps: ["12 root-owned PIDs unreadable without root"],
+        observabilityGap: "12 root-owned PIDs unreadable without root"
+      },
+      audioHealth: {
+        healthy: false,
+        dummyOutputActive: false,
+        sinkCount: 2,
+        sourceCount: 2,
+        totalXruns: 14,
+        totalErrors: 0,
+        defaultSink: "bluez_output.AA_BB_CC_DD_EE_FF.1",
+        defaultSource: "bluez_input.AA_BB_CC_DD_EE_FF.0",
+        clockRate: 48000,
+        clockQuantum: 1024,
+        btDeviceCount: 1,
+        btHfpStuckCount: 1,
+        issues: ["Bluetooth headset WH-1000XM5 stuck in HFP/mSBC"]
+      },
+      audioBt: {
+        hfpStuckCount: 1,
+        hasStuckDevice: true,
+        devices: [
+          {
+            deviceId: 84,
+            deviceName: "bluez_card.AA_BB_CC_DD_EE_FF",
+            description: "Sony WH-1000XM5",
+            nodeName: "bluez_output.AA_BB_CC_DD_EE_FF.1",
+            activeProfile: "headset-head-unit-msbc",
+            activeCodec: "mSBC",
+            activeCodecSlug: "",
+            hfpStuckWarning: true,
+            availableCodecs: ["ldac", "aac", "sbc"],
+            availableCodecOptions: [
+              { value: "ldac", label: "LDAC" },
+              { value: "aac", label: "AAC" },
+              { value: "sbc", label: "SBC" }
+            ],
+            bestA2dpCodec: "ldac"
+          }
+        ]
+      },
+      audioList: {
+        active: "music",
+        presets: [
+          { name: "music", label: "Music", kind: "dolby", active: true },
+          { name: "dynamic", label: "Dynamic", kind: "dolby", active: false },
+          { name: "studio-flat", label: "Studio Flat", kind: "user", active: false },
+          { name: "off", label: "Off", kind: "bypass", active: false }
+        ],
+        availableModes: ["music", "dynamic", "studio-flat", "off"],
+        customPresets: ["studio-flat"],
+        filterUnit: "prana-speaker-tuning.service",
+        restartFree: true
+      },
+      displayStatus: {
+        compositor: "hyprland",
+        hyprlandAvailable: true,
+        compositorError: "",
+        hasOutputs: true,
+        anyDgpuWired: true,
+        dgpuWiredOutputs: ["DP-1"],
+        primary: primaryMon,
+        monitors: [primaryMon]
+      },
+      refMonotonicNs: triageMonoNs,
+      refWallMs: triageWallMs
     }
   }
   if (mode === "daemon-rich") {
@@ -1989,7 +3270,8 @@ function previewSnapshot(mode) {
             severity: "warn",
             category: "power",
             title: "USB-PD charger below 45 W",
-            detail: "Negotiated max 27.0 W"
+            detail: "Negotiated max 27.0 W",
+            hint: "Use a 100 W+ USB-PD or Lenovo Slim Tip adapter under load"
           }
         ]
       },
@@ -2027,6 +3309,7 @@ function previewSnapshot(mode) {
         activeMode: "music",
         availableModes: ["music", "dynamic"],
         backend: "lenovo_yoga_dsp",
+        restartFree: true,
         noSuspendInstalled: true,
         quadAmpReady: true,
         ready: true
@@ -2210,6 +3493,11 @@ function previewSnapshot(mode) {
           }
         ]
       },
+      explain: null,
+      audioHealth: null,
+      audioBt: null,
+      audioList: null,
+      displayStatus: null,
       refMonotonicNs: refMonotonicNs,
       refWallMs: refWallMs
     }
@@ -2250,8 +3538,22 @@ function previewSnapshot(mode) {
         failCount: 0,
         needsRootCount: 3,
         findings: [
-          { id: "GPU_DGPU_ACTIVE_ON_BAT", severity: "warn", category: "gpu", title: "dGPU active while discharging", detail: "runtime_status=active" },
-          { id: "GPU_S0IX_PM_DISABLED", severity: "warn", category: "gpu", title: "NVIDIA S0ix power management disabled", detail: "EnableS0ixPowerManagement=0" }
+          {
+            id: "GPU_DGPU_ACTIVE_ON_BAT",
+            severity: "warn",
+            category: "gpu",
+            title: "dGPU active while discharging",
+            detail: "runtime_status=active",
+            hint: "Close GPU-bound apps or switch to hybrid iGPU rendering"
+          },
+          {
+            id: "GPU_S0IX_PM_DISABLED",
+            severity: "warn",
+            category: "gpu",
+            title: "NVIDIA S0ix power management disabled",
+            detail: "EnableS0ixPowerManagement=0",
+            hint: "Enable NVreg_EnableS0ixPowerManagement=1 in modprobe.d"
+          }
         ]
       },
       ctl: {
@@ -2277,6 +3579,7 @@ function previewSnapshot(mode) {
         activeMode: "dynamic",
         availableModes: ["music", "dynamic"],
         backend: "lenovo_yoga_dsp",
+        restartFree: true,
         noSuspendInstalled: true,
         quadAmpReady: true,
         ready: true
@@ -2303,6 +3606,11 @@ function previewSnapshot(mode) {
       leases: [],
       policyStatus: null,
       scenes: [],
+      explain: null,
+      audioHealth: null,
+      audioBt: null,
+      audioList: null,
+      displayStatus: null,
       refMonotonicNs: 0,
       refWallMs: 0
     }
@@ -2343,7 +3651,14 @@ function previewSnapshot(mode) {
         failCount: 1,
         needsRootCount: 0,
         findings: [
-          { id: "ESRT_READ_ERROR", severity: "fail", category: "esrt", title: "ESRT read error", detail: "io error" }
+          {
+            id: "ESRT_READ_ERROR",
+            severity: "fail",
+            category: "esrt",
+            title: "ESRT read error",
+            detail: "io error",
+            hint: "Run prana fw check with sudo to inspect UEFI capsule state"
+          }
         ]
       },
       ctl: null,
@@ -2367,6 +3682,11 @@ function previewSnapshot(mode) {
       leases: [],
       policyStatus: null,
       scenes: [],
+      explain: null,
+      audioHealth: null,
+      audioBt: null,
+      audioList: null,
+      displayStatus: null,
       refMonotonicNs: 0,
       refWallMs: 0
     }
@@ -2406,7 +3726,14 @@ function previewSnapshot(mode) {
       failCount: 0,
       needsRootCount: 3,
       findings: [
-        { id: "GPU_S0IX_PM_DISABLED", severity: "warn", category: "gpu", title: "NVIDIA S0ix power management disabled", detail: "EnableS0ixPowerManagement=0" }
+        {
+          id: "GPU_S0IX_PM_DISABLED",
+          severity: "warn",
+          category: "gpu",
+          title: "NVIDIA S0ix power management disabled",
+          detail: "EnableS0ixPowerManagement=0",
+          hint: "Enable NVreg_EnableS0ixPowerManagement=1 in modprobe.d"
+        }
       ]
     },
     ctl: {
@@ -2432,6 +3759,7 @@ function previewSnapshot(mode) {
       activeMode: "music",
       availableModes: ["music", "dynamic"],
       backend: "lenovo_yoga_dsp",
+      restartFree: true,
       noSuspendInstalled: true,
       quadAmpReady: true,
       ready: true
@@ -2454,6 +3782,11 @@ function previewSnapshot(mode) {
     leases: [],
     policyStatus: null,
     scenes: [],
+    explain: null,
+    audioHealth: null,
+    audioBt: null,
+    audioList: null,
+    displayStatus: null,
     refMonotonicNs: 0,
     refWallMs: 0
   }

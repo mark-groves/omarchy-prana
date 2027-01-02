@@ -28,10 +28,12 @@ Panel {
 
   // Optional synthetic state for `omarchy agent look plugin --set previewState=...`
   // Values: "" (live), "healthy", "dgpu-battery", "alert", "daemon-rich",
-  //         "desktop-igpu", "loading", "error"
+  //         "triage-rich", "desktop-igpu", "loading", "error"
   property string previewState: ""
   // Forces lazy KeyboardPanel content to instantiate during automated previews.
   property bool previewContentLoaded: false
+  // Expands diagnostic causal chains during automated layout previews.
+  property bool previewExpandDiagnostics: false
   onPreviewContentLoadedChanged: if (previewContentLoaded) panel.ensureContent()
 
   // Shared background service singleton (null in standalone look previews).
@@ -45,10 +47,15 @@ Panel {
   property bool _ttlUserPicked: false
   property string chartMetric: "watts"
   property double nowWallMs: Date.now()
+  property string pendingRestartAudioMode: ""
+  readonly property bool confirmAudioRestartOpen: pendingRestartAudioMode !== ""
 
   // Lazy content aliases (null until the panel is opened the first time).
   readonly property Item panelFlick: panel.loadedContent ? panel.loadedContent.panelFlick : null
   readonly property Item panelColumn: panel.loadedContent ? panel.loadedContent.panelColumn : null
+  readonly property Item diagnosticsSectionItem: panel.loadedContent ? panel.loadedContent.diagnosticsSectionItem : null
+  readonly property Item audioSectionItem: panel.loadedContent ? panel.loadedContent.audioSectionItem : null
+  readonly property Item actionFooterItem: panel.loadedContent ? panel.loadedContent.actionFooterItem : null
 
   // Theme-qualified palette bindings (Qt 6.12 requires Commons.Color.*).
   readonly property color foreground: Commons.Color.popups.text
@@ -122,6 +129,35 @@ Panel {
   readonly property var pendingControls: isPreview
     ? ({})
     : (svc && svc.pendingControls ? svc.pendingControls : ({}))
+
+  // Phase 3 triage, audio v3, display, and capability bindings.
+  readonly property bool supportsV3: isPreview
+    ? (previewData && previewData.supportsV3 !== undefined ? !!previewData.supportsV3 : true)
+    : (svc ? !!svc.supportsV3 : true)
+  readonly property bool fixSupported: isPreview
+    ? supportsV3
+    : (svc ? !!svc.fixSupported : true)
+  readonly property var explainData: isPreview
+    ? (previewData ? (previewData.explain || null) : null)
+    : (svc ? svc.explainData : null)
+  readonly property bool explainLoading: isPreview
+    ? false
+    : (svc ? !!svc.explainLoading : false)
+  readonly property var audioHealthData: isPreview
+    ? (previewData ? (previewData.audioHealth || null) : null)
+    : (svc ? svc.audioHealthData : null)
+  readonly property var audioBtData: isPreview
+    ? (previewData ? (previewData.audioBt || null) : null)
+    : (svc ? svc.audioBtData : null)
+  readonly property var audioListData: isPreview
+    ? (previewData ? (previewData.audioList || null) : null)
+    : (svc ? svc.audioListData : null)
+  readonly property var displayData: isPreview
+    ? (previewData ? (previewData.displayStatus || null) : null)
+    : (svc ? svc.displayData : null)
+  readonly property string lastBundlePath: isPreview
+    ? (previewData && previewData.lastBundlePath ? String(previewData.lastBundlePath) : "")
+    : (svc && svc.lastBundlePath ? String(svc.lastBundlePath) : "")
 
   // Settings & derived telemetry flags.
   readonly property string showBarMetric: typeof Model.normalizeBarMetric === "function"
@@ -231,9 +267,39 @@ Panel {
     }
     return false
   }
-  readonly property string effectiveAudioMode: audioData
-    ? String(optimistic("audio_mode", audioData.activeMode || ""))
-    : ""
+  readonly property string effectiveAudioMode: {
+    var baseMode = ""
+    if (audioListData && audioListData.active) baseMode = String(audioListData.active)
+    else if (audioData && audioData.activeMode) baseMode = String(audioData.activeMode)
+    return String(optimistic("audio_mode", baseMode))
+  }
+
+  readonly property bool hasAudioSection: {
+    if (!hasData) return false
+    var btStuck = !!(audioBtData && audioBtData.hasStuckDevice)
+      || !!(audioHealthData && Number(audioHealthData.btHfpStuckCount || 0) > 0)
+    var healthWarn = !!(audioHealthData
+      && (audioHealthData.dummyOutputActive === true
+        || Number(audioHealthData.totalXruns || 0) > 0
+        || Number(audioHealthData.totalErrors || 0) > 0))
+    var hasBt = !!(audioBtData && audioBtData.devices && typeof audioBtData.devices.length === "number" && audioBtData.devices.length > 0)
+    var hasListPresets = !!(audioListData && audioListData.presets && typeof audioListData.presets.length === "number" && audioListData.presets.length > 0)
+    var hasLegacySpeakers = !!(audioData && audioData.ready && audioData.availableModes && typeof audioData.availableModes.length === "number" && audioData.availableModes.length > 0)
+    return btStuck || healthWarn || hasBt || hasListPresets || hasLegacySpeakers
+  }
+
+  readonly property bool hasDisplaySection: hasData && !!(displayData && (displayData.primary || displayData.anyDgpuWired))
+
+  readonly property bool hasDiagnosticsSection: {
+    if (!hasData) return false
+    if (findings && typeof findings.length === "number" && findings.length > 0) return true
+    if (explainLoading) return true
+    if (explainData) {
+      if (explainData.chains && typeof explainData.chains.length === "number" && explainData.chains.length > 0) return true
+      if (explainData.observabilityGaps && typeof explainData.observabilityGaps.length === "number" && explainData.observabilityGaps.length > 0) return true
+    }
+    return false
+  }
 
   readonly property bool hasConservationControl: ctlData !== null && ctlData.conservation !== null && ctlData.conservation !== undefined
   readonly property bool hasCameraControl: ctlData !== null && ctlData.camera !== null && ctlData.camera !== undefined
@@ -304,8 +370,21 @@ Panel {
   }
 
   readonly property var audioOptions: {
-    if (!audioData || !Array.isArray(audioData.availableModes)) return []
     var out = []
+    if (audioListData && audioListData.presets && typeof audioListData.presets.length === "number" && audioListData.presets.length > 0) {
+      for (var p = 0; p < audioListData.presets.length; p++) {
+        var preset = audioListData.presets[p]
+        if (!preset || !preset.name) continue
+        var pName = String(preset.name)
+        out.push({
+          value: pName,
+          label: audioModeLabel(pName),
+          icon: pName === "dynamic" ? Model.ICON_DYNAMIC : (pName === "music" ? Model.ICON_MUSIC : "")
+        })
+      }
+      return out
+    }
+    if (!audioData || !audioData.availableModes || typeof audioData.availableModes.length !== "number") return []
     for (var i = 0; i < audioData.availableModes.length; i++) {
       var mode = String(audioData.availableModes[i])
       out.push({
@@ -494,6 +573,7 @@ Panel {
     switch (name) {
     case "music": return strings.t("audio.music")
     case "dynamic": return strings.t("audio.dynamic")
+    case "off": return strings.t("audio.off")
     default: return typeof Model.humanizeToken === "function" ? Model.humanizeToken(name) : String(name || "")
     }
   }
@@ -714,8 +794,62 @@ Panel {
   }
 
   function applyAudioMode(mode) {
-    if (isPreview || !svc || !audioData || !audioData.ready) return
+    if (isPreview || !svc || !mode) return
+    var hasList = !!(audioListData && audioListData.presets && typeof audioListData.presets.length === "number" && audioListData.presets.length > 0)
+    if (!hasList && (!audioData || !audioData.ready)) return
     svc.setAudioMode(mode)
+  }
+
+  function requestSpeakerMode(mode, requiresRestart) {
+    if (!mode) return
+    if (requiresRestart) {
+      pendingRestartAudioMode = String(mode)
+      return
+    }
+    applyAudioMode(mode)
+  }
+
+  function applySafeFix(remediationId) {
+    if (isPreview || !svc || !remediationId || !fixSupported) return
+    svc.applySafeFix(remediationId)
+  }
+
+  function rescueBluetooth(deviceId) {
+    if (isPreview || !svc) return
+    svc.rescueStuckBluetooth(deviceId)
+  }
+
+  function applyBtCodec(codec, deviceId) {
+    if (isPreview || !svc || !codec) return
+    svc.setBluetoothCodec(codec, deviceId)
+  }
+
+  function applyDisplaySwitch(mode) {
+    if (isPreview || !svc || !mode) return
+    svc.switchDisplayMode(mode)
+  }
+
+  function captureBundle() {
+    if (isPreview || !svc) return
+    svc.captureBundle()
+  }
+
+  function copyPassport() {
+    if (isPreview || !svc) return
+    svc.copyPassport()
+  }
+
+  function openLiveCockpit() {
+    if (isPreview || !svc) return
+    svc.launchLiveCockpit()
+    panelRoot.close()
+  }
+
+  function launchQuickTool(toolKey, title) {
+    if (isPreview || !svc) return
+    if (svc.launchQuickTool(toolKey, title)) {
+      panelRoot.close()
+    }
   }
 
   function activateScene(name) {
@@ -788,6 +922,8 @@ Panel {
   property string cursorRow: ""
   property int sceneCursorIndex: 0
   property int leaseActionIndex: 0
+  property int diagCursorIndex: 0
+  property int footerCursorIndex: 0
 
   onScenesChanged: {
     var maxIdx = Math.max(0, Math.min(scenes.length, 8) - 1)
@@ -842,7 +978,18 @@ Panel {
       if (hasChargeStartControl) rows.push("chargeStart")
       if (hasChargeEndControl) rows.push("chargeEnd")
     }
-    if (audioData && audioData.ready && audioOptions.length > 0) rows.push("audio")
+    if (hasDisplaySection && displayData && displayData.hyprlandAvailable) rows.push("display")
+    if (hasAudioSection) {
+      if ((audioBtData && audioBtData.hasStuckDevice) || (audioHealthData && Number(audioHealthData.btHfpStuckCount || 0) > 0)) {
+        rows.push("audioRescue")
+      }
+      if (audioBtData && audioBtData.devices && typeof audioBtData.devices.length === "number" && audioBtData.devices.length > 0) {
+        rows.push("audioBt")
+      }
+      if (audioOptions.length > 0) rows.push("audio")
+    }
+    if (hasDiagnosticsSection) rows.push("diagnostics")
+    rows.push("footer")
     return rows
   }
   onCursorRowsChanged: {
@@ -962,6 +1109,26 @@ Panel {
         applyChargeThreshold("end", Math.max(40, Math.min(100, effectiveChargeEnd + dx * 5)))
       }
       break
+    case "display":
+      if (hasDisplaySection && displayData && displayData.hyprlandAvailable) {
+        applyDisplaySwitch(forward ? "battery" : "ac")
+      }
+      break
+    case "audioBt":
+      if (audioSectionItem && audioSectionItem.primaryBtDevice) {
+        var dev = audioSectionItem.primaryBtDevice
+        var codecs = dev.availableCodecs
+        if (codecs && typeof codecs.length === "number" && codecs.length > 0) {
+          var ci = -1
+          var activeCodec = audioSectionItem.activeBtCodecValue
+          for (var c = 0; c < codecs.length; c++) {
+            if (String(codecs[c]) === activeCodec) { ci = c; break }
+          }
+          var nextCi = Math.max(0, Math.min(codecs.length - 1, (ci < 0 ? 0 : ci) + dx))
+          applyBtCodec(String(codecs[nextCi]), Number(dev.deviceId || 0))
+        }
+      }
+      break
     case "audio":
       if (audioOptions.length > 0) {
         var ai = -1
@@ -969,7 +1136,18 @@ Panel {
           if (audioOptions[j].value === effectiveAudioMode) { ai = j; break }
         }
         var nextAi = Math.max(0, Math.min(audioOptions.length - 1, (ai < 0 ? 0 : ai) + dx))
-        applyAudioMode(audioOptions[nextAi].value)
+        var restartNeeded = audioSectionItem ? !audioSectionItem.restartFree : false
+        requestSpeakerMode(audioOptions[nextAi].value, restartNeeded)
+      }
+      break
+    case "diagnostics":
+      if (diagnosticsSectionItem && diagnosticsSectionItem.itemCount > 0) {
+        diagCursorIndex = Math.max(0, Math.min(diagnosticsSectionItem.itemCount - 1, diagCursorIndex + dx))
+      }
+      break
+    case "footer":
+      if (actionFooterItem && actionFooterItem.actionCount > 0) {
+        footerCursorIndex = Math.max(0, Math.min(actionFooterItem.actionCount - 1, footerCursorIndex + dx))
       }
       break
     default:
@@ -1042,13 +1220,48 @@ Panel {
         applyKbdLevel(Model.nextKbdLevel(effectiveKbdLevel, Number(ctlData.kbdMaxBrightness || 2)))
       }
       break
+    case "display":
+      if (hasDisplaySection && displayData && displayData.hyprlandAvailable) {
+        applyDisplaySwitch(doctorData && doctorData.acOnline ? "battery" : "ac")
+      }
+      break
+    case "audioRescue":
+      rescueBluetooth(audioSectionItem ? audioSectionItem.primaryBtDeviceId : 0)
+      break
+    case "audioBt":
+      if (audioSectionItem && audioSectionItem.primaryBtDevice) {
+        var btDev = audioSectionItem.primaryBtDevice
+        var btCodecs = btDev.availableCodecs
+        if (btCodecs && typeof btCodecs.length === "number" && btCodecs.length > 0) {
+          var bci = -1
+          var curCodec = audioSectionItem.activeBtCodecValue
+          for (var bc = 0; bc < btCodecs.length; bc++) {
+            if (String(btCodecs[bc]) === curCodec) { bci = bc; break }
+          }
+          applyBtCodec(String(btCodecs[(bci + 1) % btCodecs.length]), Number(btDev.deviceId || 0))
+        }
+      }
+      break
     case "audio":
       if (audioOptions.length > 0) {
         var ai = -1
         for (var j = 0; j < audioOptions.length; j++) {
           if (audioOptions[j].value === effectiveAudioMode) { ai = j; break }
         }
-        applyAudioMode(audioOptions[(ai + 1) % audioOptions.length].value)
+        var needsRestart = audioSectionItem ? !audioSectionItem.restartFree : false
+        requestSpeakerMode(audioOptions[(ai + 1) % audioOptions.length].value, needsRestart)
+      }
+      break
+    case "diagnostics":
+      if (diagnosticsSectionItem && diagnosticsSectionItem.itemCount > 0) {
+        var clampedDiag = Math.max(0, Math.min(diagnosticsSectionItem.itemCount - 1, diagCursorIndex))
+        diagnosticsSectionItem.toggleItemAt(clampedDiag)
+      }
+      break
+    case "footer":
+      if (actionFooterItem && actionFooterItem.actionCount > 0) {
+        var clampedFooter = Math.max(0, Math.min(actionFooterItem.actionCount - 1, footerCursorIndex))
+        actionFooterItem.activateAt(clampedFooter)
       }
       break
     default:
@@ -1111,6 +1324,7 @@ Panel {
       cursorActive = false
       cursorRow = cursorRows.length > 0 ? cursorRows[0] : ""
       leaseActionIndex = 0
+      pendingRestartAudioMode = ""
       nowWallMs = Date.now()
       if (panelFlick) panelFlick.contentY = 0
       if (!isPreview && svc && !_countedOpen && typeof svc.panelOpened === "function") {
@@ -1118,6 +1332,7 @@ Panel {
         svc.panelOpened()
       }
     } else {
+      pendingRestartAudioMode = ""
       if (_countedOpen && _registeredSvc && typeof _registeredSvc.panelClosed === "function") {
         _registeredSvc.panelClosed()
       }
@@ -1226,9 +1441,43 @@ Panel {
       id: keyCatcher
       property alias panelFlick: panelFlick
       property alias panelColumn: contentCol
+      property alias diagnosticsSectionItem: diagSection
+      property alias audioSectionItem: audioSection
+      property alias actionFooterItem: actionFooter
 
       anchors.fill: parent
       implicitHeight: contentCol.implicitHeight
+      blocked: panelRoot.confirmAudioRestartOpen
+
+      ConfirmDialog {
+        id: audioRestartDialog
+        anchors.fill: parent
+        z: 20
+        opened: panelRoot.confirmAudioRestartOpen
+        onOpenedChanged: {
+          selectedIndex = 0
+          if (opened) forceActiveFocus()
+          else keyCatcher.forceActiveFocus()
+        }
+        Keys.onPressed: function(event) {
+          handleKey(event)
+          event.accepted = true
+        }
+        message: strings.t("confirm.audioRestartMessage")
+          .arg(panelRoot.audioModeLabel(panelRoot.pendingRestartAudioMode))
+        confirmText: strings.t("confirm.audioRestartConfirm")
+        cancelText: strings.t("confirm.cancel")
+        foreground: panelRoot.foreground
+        background: panelRoot.background
+        selectedText: panelRoot.accent
+        fontFamily: panelRoot.fontFamily
+        onCanceled: panelRoot.pendingRestartAudioMode = ""
+        onConfirmed: {
+          var targetMode = panelRoot.pendingRestartAudioMode
+          panelRoot.pendingRestartAudioMode = ""
+          panelRoot.applyAudioMode(targetMode)
+        }
+      }
 
       onMoveRequested: function(dx, dy) {
         moveGate.reset()
@@ -2581,14 +2830,64 @@ Panel {
             }
           }
 
-          // --- Section: Speakers ---
+          // --- Section: Display Hz / VRR / HDR & AC/Battery Switch ---
           PanelSeparator {
-            visible: panelRoot.hasData && panelRoot.audioData !== null && panelRoot.audioData.ready
+            visible: panelRoot.hasDisplaySection
             foreground: panelRoot.foreground
           }
 
           Column {
-            visible: panelRoot.hasData && panelRoot.audioData !== null && panelRoot.audioData.ready
+            id: displaySectionWrap
+            visible: panelRoot.hasDisplaySection
+            width: parent.width
+            spacing: Style.space(6)
+
+            PanelSectionHeader {
+              width: parent.width
+              horizontalAlignment: Qt.AlignLeading
+              text: strings.t("section.display")
+              foreground: panelRoot.foreground
+              fontFamily: panelRoot.fontFamily
+            }
+
+            PranaUi.DisplaySection {
+              id: displaySection
+              width: parent.width
+              displayData: panelRoot.displayData
+              acOnline: !!(panelRoot.doctorData && panelRoot.doctorData.acOnline)
+              pendingControls: panelRoot.pendingControls
+              hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "display"
+              foreground: panelRoot.foreground
+              background: panelRoot.background
+              accent: panelRoot.accent
+              warningColor: panelRoot.warningColor
+              urgentColor: panelRoot.urgent
+              fontFamily: panelRoot.fontFamily
+              vrrOnLabel: strings.t("display.vrrOn")
+              vrrOffLabel: strings.t("display.vrrOff")
+              vrrRangeTemplate: strings.t("display.vrrRange")
+              hdrLabel: strings.t("display.hdr")
+              dgpuWiredLabel: strings.t("display.dgpuWired")
+              dgpuWiredTooltipTemplate: strings.t("display.dgpuWiredTooltip")
+              switchAcLabel: strings.t("display.switchAc")
+              switchBatteryLabel: strings.t("display.switchBattery")
+              hzTemplate: strings.t("display.hz")
+              resolutionHzTemplate: strings.t("display.resolutionHz")
+              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(displaySectionWrap)
+              onSwitchModeRequested: function(mode) { panelRoot.applyDisplaySwitch(mode) }
+              onRowHovered: panelRoot.setCursor("display")
+            }
+          }
+
+          // --- Section: Audio Rescue, Bluetooth Codecs & Speaker Modes ---
+          PanelSeparator {
+            visible: panelRoot.hasAudioSection
+            foreground: panelRoot.foreground
+          }
+
+          Column {
+            id: audioSectionWrap
+            visible: panelRoot.hasAudioSection
             width: parent.width
             spacing: Style.space(6)
 
@@ -2600,22 +2899,55 @@ Panel {
               fontFamily: panelRoot.fontFamily
             }
 
-            PranaUi.SegmentedRow {
-              id: audioPicker
+            PranaUi.AudioSection {
+              id: audioSection
               width: parent.width
-              options: panelRoot.audioOptions
-              value: panelRoot.effectiveAudioMode
-              busy: panelRoot.isPending("audio_mode")
-              hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "audio"
+              audioData: panelRoot.audioData
+              audioHealth: panelRoot.audioHealthData
+              audioBt: panelRoot.audioBtData
+              audioList: panelRoot.audioListData
+              effectiveAudioMode: panelRoot.effectiveAudioMode
+              pendingControls: panelRoot.pendingControls
+              hasCursor: panelRoot.cursorActive && (
+                panelRoot.cursorRow === "audioRescue"
+                || panelRoot.cursorRow === "audioBt"
+                || panelRoot.cursorRow === "audio"
+              )
+              cursorSubRow: panelRoot.cursorRow === "audioRescue"
+                ? "rescue"
+                : (panelRoot.cursorRow === "audioBt" ? "btCodec" : "speakers")
               moveGate: moveGate
               foreground: panelRoot.foreground
               background: panelRoot.background
               accent: panelRoot.accent
+              warningColor: panelRoot.warningColor
+              urgentColor: panelRoot.urgent
               fontFamily: panelRoot.fontFamily
-              fontSize: Style.font.bodySmall
-              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(audioPicker)
-              onPicked: function(mode) { panelRoot.applyAudioMode(mode) }
-              onChipHovered: panelRoot.setCursor("audio")
+              rescueTitle: strings.t("audio.rescueTitle")
+              rescueSubtitleTemplate: strings.t("audio.rescueSubtitle")
+              rescueGenericSubtitle: strings.t("audio.rescueGenericSubtitle")
+              rescueButtonLabel: strings.t("audio.rescueButton")
+              dummyOutputWarning: strings.t("audio.dummyOutputWarning")
+              xrunsWarningTemplate: strings.t("audio.xrunsWarning")
+              clockInfoTemplate: strings.t("audio.clockInfo")
+              btHeaderLabel: strings.t("audio.btHeader")
+              btStuckBadge: strings.t("audio.btStuckBadge")
+              speakerModesLabel: strings.t("audio.speakerModes")
+              restartNoticeText: strings.t("audio.restartNotice")
+              modeMusicLabel: strings.t("audio.music")
+              modeDynamicLabel: strings.t("audio.dynamic")
+              modeOffLabel: strings.t("audio.off")
+              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(audioSectionWrap)
+              onRescueRequested: function(devId) { panelRoot.rescueBluetooth(devId) }
+              onBtCodecRequested: function(codec, devId) { panelRoot.applyBtCodec(codec, devId) }
+              onSpeakerModeRequested: function(mode, requiresRestart) {
+                panelRoot.requestSpeakerMode(mode, requiresRestart)
+              }
+              onSubRowHovered: function(subRow) {
+                if (subRow === "rescue") panelRoot.setCursor("audioRescue")
+                else if (subRow === "btCodec") panelRoot.setCursor("audioBt")
+                else panelRoot.setCursor("audio")
+              }
             }
           }
 
@@ -2770,16 +3102,17 @@ Panel {
             }
           }
 
-          // --- Section: Diagnostics Findings ---
+          // --- Section: Actionable Diagnostics (Explain + Tier-1 Safe Fix) ---
           PanelSeparator {
-            visible: panelRoot.hasData && panelRoot.findings.length > 0
+            visible: panelRoot.hasDiagnosticsSection
             foreground: panelRoot.foreground
           }
 
           Column {
-            visible: panelRoot.hasData && panelRoot.findings.length > 0
+            id: diagSectionWrap
+            visible: panelRoot.hasDiagnosticsSection
             width: parent.width
-            spacing: Style.space(5)
+            spacing: Style.space(6)
 
             PanelSectionHeader {
               width: parent.width
@@ -2789,37 +3122,114 @@ Panel {
               fontFamily: panelRoot.fontFamily
             }
 
-            Repeater {
-              model: panelRoot.findings
-
-              delegate: Row {
-                required property var modelData
-                width: contentCol.width
-                spacing: Style.space(6)
-
-                PlainText {
-                  text: modelData.severity === "fail"
-                    ? (Model.ICON_FAIL || Model.ICON_ALERT)
-                    : (Model.ICON_WARN || Model.ICON_ALERT)
-                  color: modelData.severity === "fail" ? panelRoot.urgent : panelRoot.warningColor
-                  font.family: panelRoot.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  elide: Text.ElideNone
-                }
-
-                PlainText {
-                  width: Math.max(0, parent.width - Style.space(22))
-                  text: modelData.title
-                  color: modelData.severity === "fail" ? panelRoot.urgent : panelRoot.foreground
-                  font.family: panelRoot.fontFamily
-                  font.pixelSize: Style.font.caption
-                  wrapMode: Text.WordWrap
+            PranaUi.DiagnosticsSection {
+              id: diagSection
+              width: parent.width
+              findings: panelRoot.findings
+              explainData: panelRoot.explainData
+              explainLoading: panelRoot.explainLoading
+              fixSupported: panelRoot.fixSupported
+              pendingControls: panelRoot.pendingControls
+              defaultExpandAll: panelRoot.previewExpandDiagnostics
+              hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "diagnostics"
+              cursorIndex: panelRoot.diagCursorIndex
+              foreground: panelRoot.foreground
+              background: panelRoot.background
+              accent: panelRoot.accent
+              warningColor: panelRoot.warningColor
+              urgentColor: panelRoot.urgent
+              fontFamily: panelRoot.fontFamily
+              confidenceTemplate: strings.t("diag.confidence")
+              safeFixLabel: strings.t("diag.safeFix")
+              fixPendingLabel: strings.t("diag.fixPending")
+              humanGatedBadge: strings.t("diag.humanGated")
+              observeBadge: strings.t("diag.observe")
+              rebootRequiredBadge: strings.t("diag.rebootRequired")
+              evidenceHeader: strings.t("diag.evidence")
+              hintLabel: strings.t("diag.hint")
+              loadingExplainText: strings.t("diag.loading")
+              observabilityGapLabel: strings.t("diag.observabilityGap")
+              expandTooltip: strings.t("diag.expandTooltip")
+              collapseTooltip: strings.t("diag.collapseTooltip")
+              humanGatedTooltip: strings.t("diag.humanGatedTooltip")
+              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(diagSectionWrap)
+              onRowHovered: function(idx) {
+                panelRoot.diagCursorIndex = idx
+                panelRoot.setCursor("diagnostics")
+              }
+              onExpandToggled: function(itemKey, expanded) {
+                if (expanded && !panelRoot.isPreview && panelRoot.svc && !panelRoot.svc.explainLoaded) {
+                  panelRoot.svc.refreshExplain(false)
                 }
               }
+              onSafeFixRequested: function(remId) { panelRoot.applySafeFix(remId) }
             }
           }
 
-          // --- Phase 3 Extension Point: Explain / Fix, Audio Health & BT, Display Hz/VRR/HDR, Utility Launchers ---
+          // --- Section: Utility & Terminal Launchers Footer ---
+          PanelSeparator {
+            visible: panelRoot.hasData
+            foreground: panelRoot.foreground
+          }
+
+          Column {
+            id: footerSectionWrap
+            visible: panelRoot.hasData
+            width: parent.width
+            spacing: Style.space(6)
+
+            PanelSectionHeader {
+              width: parent.width
+              horizontalAlignment: Qt.AlignLeading
+              text: strings.t("section.tools")
+              foreground: panelRoot.foreground
+              fontFamily: panelRoot.fontFamily
+            }
+
+            PranaUi.ActionFooter {
+              id: actionFooter
+              width: parent.width
+              daemonConnected: panelRoot.daemonConnected
+              supportsV3: panelRoot.supportsV3
+              pendingControls: panelRoot.pendingControls
+              lastBundlePath: panelRoot.lastBundlePath
+              hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "footer"
+              cursorIndex: panelRoot.footerCursorIndex
+              foreground: panelRoot.foreground
+              background: panelRoot.background
+              accent: panelRoot.accent
+              warningColor: panelRoot.warningColor
+              urgentColor: panelRoot.urgent
+              fontFamily: panelRoot.fontFamily
+              cockpitLabel: strings.t("footer.cockpit")
+              cockpitTooltip: strings.t("footer.cockpitTooltip")
+              bundleLabel: strings.t("footer.bundle")
+              bundleTooltip: strings.t("footer.bundleTooltip")
+              passportLabel: strings.t("footer.passport")
+              passportTooltip: strings.t("footer.passportTooltip")
+              fwLabel: strings.t("footer.firmware")
+              fwTooltip: strings.t("footer.firmwareTooltip")
+              securityLabel: strings.t("footer.security")
+              securityTooltip: strings.t("footer.securityTooltip")
+              historyLabel: strings.t("footer.history")
+              historyTooltip: strings.t("footer.historyTooltip")
+              setupLabel: strings.t("footer.setup")
+              setupTooltip: strings.t("footer.setupTooltip")
+              requiresV3Tooltip: strings.t("footer.requiresV3")
+              bundleSavedTemplate: strings.t("footer.bundleSaved")
+              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(footerSectionWrap)
+              onActionHovered: function(idx) {
+                panelRoot.footerCursorIndex = idx
+                panelRoot.setCursor("footer")
+              }
+              onCockpitRequested: panelRoot.openLiveCockpit()
+              onBundleRequested: panelRoot.captureBundle()
+              onPassportRequested: panelRoot.copyPassport()
+              onQuickToolRequested: function(toolKey, title) {
+                panelRoot.launchQuickTool(toolKey, title)
+              }
+            }
+          }
         }
       }
     }
