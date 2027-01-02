@@ -18,6 +18,7 @@ Row {
   property string lockedTooltip: ""
   property bool hasCursor: false
   property int cursorIndex: -1
+  property var moveGate: null
   property color foreground: Commons.Color.popups.text
   property color background: Commons.Color.popups.background
   property color accent: Commons.Color.accent
@@ -26,6 +27,13 @@ Row {
   property real padY: Style.space(5)
 
   readonly property int optionCount: options && typeof options.length === "number" ? options.length : 0
+  readonly property int selectedIndex: {
+    if (!options || typeof options.length !== "number") return -1
+    for (var i = 0; i < options.length; i++) {
+      if (options[i] && String(options[i].value) === value) return i
+    }
+    return -1
+  }
   readonly property int chipWidth: optionCount > 0
     ? Math.max(0, Math.floor((width - spacing * (optionCount - 1)) / optionCount))
     : 0
@@ -64,7 +72,7 @@ Row {
         text: modelData && modelData.label ? String(modelData.label) : ""
         iconText: modelData && modelData.icon ? String(modelData.icon) : ""
         selected: chipWrap.isSelected
-        hasCursor: seg.hasCursor && (seg.cursorIndex >= 0 ? seg.cursorIndex === chipWrap.index : chipWrap.isSelected)
+        hasCursor: seg.hasCursor && chipWrap.index === (seg.cursorIndex >= 0 ? seg.cursorIndex : (seg.selectedIndex >= 0 ? seg.selectedIndex : 0))
         bordered: true
         enabled: !chipWrap.isDisabled && !seg.busy
         opacity: chipWrap.isDisabled ? 0.52 : (seg.busy ? 0.78 : 1.0)
@@ -90,9 +98,6 @@ Row {
             seg.picked(String(modelData.value))
           }
         }
-        onHovered: function(isHovered) {
-          if (isHovered) seg.chipHovered(chipWrap.index)
-        }
       }
 
       // Disabled Button disables its internal MouseArea; overlay a passive
@@ -105,7 +110,14 @@ Row {
         hoverEnabled: true
         acceptedButtons: Qt.NoButton
         cursorShape: Qt.ArrowCursor
-        onEntered: seg.chipHovered(chipWrap.index)
+      }
+
+      HoverHandler {
+        onPointChanged: {
+          if (hovered && (!seg.moveGate || seg.moveGate.moved(chipWrap, point.position))) {
+            seg.chipHovered(chipWrap.index)
+          }
+        }
       }
 
       PanelToolTip {

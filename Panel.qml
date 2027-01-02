@@ -127,6 +127,22 @@ Panel {
   readonly property string showBarMetric: typeof Model.normalizeBarMetric === "function"
     ? Model.normalizeBarMetric(setting("showBarMetric", "off"))
     : String(setting("showBarMetric", "off") || "off")
+  readonly property int defaultLeaseMinutes: {
+    var raw = Number(setting("defaultLeaseMinutes", 30))
+    if (!isFinite(raw)) return 30
+    return Math.max(5, Math.min(240, Math.round(raw)))
+  }
+  readonly property var ttlBuckets: typeof Model.buildTtlBuckets === "function"
+    ? Model.buildTtlBuckets(defaultLeaseMinutes)
+    : [0, 15, 30, 60]
+  onTtlBucketsChanged: {
+    if (Array.isArray(ttlBuckets) && ttlBuckets.indexOf(selectedTtlMinutes) < 0) {
+      selectedTtlMinutes = selectedTtlMinutes > 0 && ttlBuckets.indexOf(defaultLeaseMinutes) >= 0
+        ? defaultLeaseMinutes
+        : 0
+    }
+  }
+  readonly property var chartMetrics: ["watts", "temp", "fans", "dgpu"]
   readonly property int effectiveTtlMinutes: daemonConnected ? selectedTtlMinutes : 0
 
   readonly property string dgpuStatus: gpuData && gpuData.dgpuStatus
@@ -190,7 +206,7 @@ Panel {
       ? controlErrorTag
       : Commons.I18n.formatNumber(controlErrorCode)
     if (controlErrorMessage !== "") {
-      return strings.t("error.controlFailedDetail").arg(codeText).arg(controlErrorMessage)
+      return Model.formatTemplate(strings.t("error.controlFailedDetail"), [codeText, controlErrorMessage])
     }
     return strings.t("error.controlFailed").arg(codeText)
   }
@@ -261,12 +277,15 @@ Panel {
     return out
   }
 
-  readonly property var ttlOptions: [
-    { value: "0", label: strings.t("ttl.permanent") },
-    { value: "15", label: strings.t("ttl.m15") },
-    { value: "30", label: strings.t("ttl.m30") },
-    { value: "60", label: strings.t("ttl.h1") }
-  ]
+  readonly property var ttlOptions: {
+    var buckets = Array.isArray(ttlBuckets) && ttlBuckets.length > 0 ? ttlBuckets : [0, 15, 30, 60]
+    var out = []
+    for (var i = 0; i < buckets.length; i++) {
+      var m = Number(buckets[i])
+      out.push({ value: String(m), label: formatTtlLabel(m) })
+    }
+    return out
+  }
 
   readonly property var kbdSegmentOptions: {
     if (!hasKbdControl) return []
@@ -388,9 +407,11 @@ Panel {
         return strings.t("label.barWatts").arg(Commons.I18n.formatNumber(Number(data.value), 1))
       }
       if (data.kind === "lease") {
-        var ms = data.remainingMs !== undefined ? Number(data.remainingMs)
-          : (data.ms !== undefined ? Number(data.ms) : Number(data.value))
-        return ms > 0 ? formatDurationMs(ms) : ""
+        var rawMs = data.remainingMs !== undefined ? data.remainingMs
+          : (data.ms !== undefined ? data.ms : data.value)
+        if (rawMs === null || rawMs === undefined) return ""
+        var ms = Number(rawMs)
+        return isFinite(ms) && ms > 0 ? formatDurationMs(ms) : ""
       }
       return ""
     }
@@ -486,11 +507,13 @@ Panel {
     }
   }
 
-  function ttlLabel(minutes) {
-    if (minutes === 15) return strings.t("ttl.m15")
-    if (minutes === 30) return strings.t("ttl.m30")
-    if (minutes === 60) return strings.t("ttl.h1")
-    return strings.t("ttl.permanent")
+  function formatTtlLabel(minutes) {
+    var m = Math.round(Number(minutes) || 0)
+    if (m <= 0) return strings.t("ttl.permanent")
+    if (m === 15) return strings.t("ttl.m15")
+    if (m === 30) return strings.t("ttl.m30")
+    if (m === 60) return strings.t("ttl.h1")
+    return formatDurationMs(m * 60000)
   }
 
   function formatKnobLabel(knob) {
@@ -512,13 +535,15 @@ Panel {
   }
 
   function formatDurationMs(ms) {
-    var clamped = Math.max(0, Number(ms) || 0)
+    if (ms === null || ms === undefined) return strings.t("label.leaseHeld")
+    var numeric = Number(ms)
+    if (!isFinite(numeric) || numeric <= 0) return strings.t("label.leaseExpiring")
     var parts = typeof Model.durationParts === "function"
-      ? Model.durationParts(clamped)
+      ? Model.durationParts(numeric)
       : {
-          hours: Math.floor(clamped / 3600000),
-          minutes: Math.floor((clamped % 3600000) / 60000),
-          seconds: Math.floor((clamped % 60000) / 1000)
+          hours: Math.floor(numeric / 3600000),
+          minutes: Math.floor((numeric % 3600000) / 60000),
+          seconds: Math.floor((numeric % 60000) / 1000)
         }
     if (parts.hours > 0 && parts.minutes > 0) {
       return strings.t("label.durationHoursMinutes")
@@ -695,7 +720,6 @@ Panel {
 
   function activateScene(name) {
     if (isPreview || !svc || !name) return
-    svc.applyScene(name, effectiveTtlMinutes)
     var label = typeof Model.humanizeToken === "function" ? Model.humanizeToken(name) : name
     for (var i = 0; i < scenes.length; i++) {
       if (scenes[i] && scenes[i].name === name && scenes[i].label) {
@@ -703,7 +727,19 @@ Panel {
         break
       }
     }
-    showOsd(Model.ICON_BOLT || Model.ICON_LAPTOP, strings.t("osd.sceneApplied").arg(label))
+    svc.applyScene(name, effectiveTtlMinutes, function(res) {
+      if (res && res.coalesced) return
+      if (res && res.ok) {
+        panelRoot.showOsd(Model.ICON_BOLT || Model.ICON_LAPTOP, strings.t("osd.sceneApplied").arg(label))
+      } else {
+        panelRoot.showOsd(
+          Model.ICON_ALERT,
+          panelRoot.controlError !== ""
+            ? panelRoot.controlError
+            : strings.t("error.controlFailed").arg("1")
+        )
+      }
+    })
   }
 
   function cycleBarMetric() {
@@ -751,11 +787,50 @@ Panel {
   property bool cursorActive: false
   property string cursorRow: ""
   property int sceneCursorIndex: 0
+  property int leaseActionIndex: 0
+
+  onScenesChanged: {
+    var maxIdx = Math.max(0, Math.min(scenes.length, 8) - 1)
+    if (sceneCursorIndex > maxIdx) sceneCursorIndex = maxIdx
+  }
+
+  function findLeaseByRowKey(rowKey) {
+    if (!rowKey || rowKey.indexOf("lease:") !== 0) return null
+    var idStr = rowKey.slice(6)
+    for (var i = 0; i < leases.length; i++) {
+      var l = leases[i]
+      if (l && l.id !== undefined && String(Number(l.id)) === idStr) return l
+    }
+    return null
+  }
+
+  function leaseVisibleActions(lease) {
+    if (!lease) return []
+    var hasExpiry = (lease.expiresAtNs !== null && lease.expiresAtNs !== undefined && Number(lease.expiresAtNs) > 0)
+      || (lease.expiresMonotonicNs !== null && lease.expiresMonotonicNs !== undefined && Number(lease.expiresMonotonicNs) > 0)
+    var condOnly = !!(lease.conditionHeld === true && !hasExpiry)
+    var remMs = condOnly ? null : (typeof Model.leaseRemainingMs === "function"
+      ? Model.leaseRemainingMs(lease, refMonotonicNs, refWallMs, nowWallMs)
+      : (isFinite(Number(lease.remainingMs)) && Number(lease.remainingMs) > 0 ? Number(lease.remainingMs) : 0))
+    var canExtend = !condOnly && remMs !== null && remMs !== undefined && Number(remMs) > 0
+    return canExtend ? ["extend", "commit", "revert"] : ["commit", "revert"]
+  }
 
   readonly property var cursorRows: {
     var rows = ["refresh"]
     if (!hasData) return rows
-    if (scenes.length > 0) rows.push("scenes")
+    if (ringSamples.length >= 2) rows.push("trends")
+    if (daemonConnected) {
+      for (var li = 0; li < leases.length; li++) {
+        var lease = leases[li]
+        if (lease && lease.id !== undefined) {
+          var lk = "lease:" + Number(lease.id)
+          if (rows.indexOf(lk) < 0) rows.push(lk)
+        }
+      }
+      if (hasPolicyStatus) rows.push("policyReload")
+    }
+    if (sceneRows.length > 0) rows.push("scenes")
     if (ctlData !== null) {
       if (daemonConnected) rows.push("ttl")
       if (presetOptions.length > 0) rows.push("preset")
@@ -783,22 +858,54 @@ Panel {
 
   function moveCursor(dy) {
     if (cursorRows.length === 0) return
+    if (cursorRow === "scenes" && sceneRows.length > 1) {
+      var maxScenes = Math.min(scenes.length, 8)
+      var curSceneRow = Math.floor(sceneCursorIndex / 4)
+      var nextSceneRow = curSceneRow + (dy > 0 ? 1 : -1)
+      if (nextSceneRow >= 0 && nextSceneRow < sceneRows.length) {
+        sceneCursorIndex = Math.max(0, Math.min(maxScenes - 1, nextSceneRow * 4 + (sceneCursorIndex % 4)))
+        return
+      }
+    }
     var idx = cursorRows.indexOf(cursorRow)
     if (idx < 0) idx = 0
-    cursorRow = cursorRows[Math.max(0, Math.min(cursorRows.length - 1, idx + dy))]
+    var nextRow = cursorRows[Math.max(0, Math.min(cursorRows.length - 1, idx + dy))]
+    if (nextRow === "scenes" && nextRow !== cursorRow && sceneRows.length > 1) {
+      var totalScenes = Math.min(scenes.length, 8)
+      var targetSceneRow = dy < 0 ? (sceneRows.length - 1) : 0
+      sceneCursorIndex = Math.max(0, Math.min(totalScenes - 1, targetSceneRow * 4 + (sceneCursorIndex % 4)))
+    }
+    cursorRow = nextRow
+    if (cursorRow.indexOf("lease:") === 0) {
+      var actions = leaseVisibleActions(findLeaseByRowKey(cursorRow))
+      if (actions.length > 0 && leaseActionIndex >= actions.length) {
+        leaseActionIndex = actions.length - 1
+      }
+    }
     if (cursorRow === "refresh" && panelFlick) panelFlick.contentY = 0
   }
 
   function adjustCursor(dx) {
     var forward = dx > 0
     switch (cursorRow) {
-    case "scenes":
-      if (scenes.length > 0) {
-        sceneCursorIndex = Math.max(0, Math.min(Math.min(scenes.length, 8) - 1, sceneCursorIndex + dx))
+    case "trends": {
+      var mi = chartMetrics.indexOf(chartMetric)
+      if (mi < 0) mi = 0
+      var nextMi = Math.max(0, Math.min(chartMetrics.length - 1, mi + dx))
+      chartMetric = chartMetrics[nextMi]
+      break
+    }
+    case "scenes": {
+      var maxScenes = Math.min(scenes.length, 8)
+      if (maxScenes > 0) {
+        sceneCursorIndex = Math.max(0, Math.min(maxScenes - 1, sceneCursorIndex + dx))
       }
       break
+    }
     case "ttl": {
-      var buckets = Model.LEASE_TTL_MINUTES || [0, 15, 30, 60]
+      var buckets = Array.isArray(panelRoot.ttlBuckets) && panelRoot.ttlBuckets.length > 0
+        ? panelRoot.ttlBuckets
+        : [0, 15, 30, 60]
       var ti = buckets.indexOf(selectedTtlMinutes)
       if (ti < 0) ti = 0
       var nextTi = Math.max(0, Math.min(buckets.length - 1, ti + dx))
@@ -865,6 +972,15 @@ Panel {
         applyAudioMode(audioOptions[nextAi].value)
       }
       break
+    default:
+      if (cursorRow.indexOf("lease:") === 0) {
+        var leaseActions = leaseVisibleActions(findLeaseByRowKey(cursorRow))
+        if (leaseActions.length > 0) {
+          var clampedAct = Math.max(0, Math.min(leaseActions.length - 1, leaseActionIndex))
+          leaseActionIndex = Math.max(0, Math.min(leaseActions.length - 1, clampedAct + dx))
+        }
+      }
+      break
     }
   }
 
@@ -873,13 +989,28 @@ Panel {
     case "refresh":
       refreshNow()
       break
-    case "scenes":
-      if (scenes.length > 0 && sceneCursorIndex >= 0 && sceneCursorIndex < scenes.length) {
-        activateScene(String(scenes[sceneCursorIndex].name))
+    case "trends": {
+      var mi = chartMetrics.indexOf(chartMetric)
+      chartMetric = chartMetrics[(mi + 1) % chartMetrics.length]
+      break
+    }
+    case "policyReload":
+      if (!isPreview && svc && !(pendingControls && pendingControls["policy_reload"] === true)) {
+        svc.reloadPolicy()
       }
       break
+    case "scenes": {
+      var sRow = Math.floor(sceneCursorIndex / 4)
+      var sCol = sceneCursorIndex % 4
+      if (sRow >= 0 && sRow < sceneRows.length && sCol >= 0 && sCol < sceneRows[sRow].length) {
+        activateScene(String(sceneRows[sRow][sCol].value))
+      }
+      break
+    }
     case "ttl": {
-      var buckets = Model.LEASE_TTL_MINUTES || [0, 15, 30, 60]
+      var buckets = Array.isArray(panelRoot.ttlBuckets) && panelRoot.ttlBuckets.length > 0
+        ? panelRoot.ttlBuckets
+        : [0, 15, 30, 60]
       var ti = buckets.indexOf(selectedTtlMinutes)
       _ttlUserPicked = true
       selectedTtlMinutes = buckets[(ti + 1) % buckets.length]
@@ -918,6 +1049,24 @@ Panel {
           if (audioOptions[j].value === effectiveAudioMode) { ai = j; break }
         }
         applyAudioMode(audioOptions[(ai + 1) % audioOptions.length].value)
+      }
+      break
+    default:
+      if (cursorRow.indexOf("lease:") === 0 && !isPreview && svc) {
+        var lease = findLeaseByRowKey(cursorRow)
+        if (lease && lease.id !== undefined) {
+          var lid = Number(lease.id)
+          var lPending = !!(pendingControls && (pendingControls["lease:" + lid] === true || pendingControls["lease_" + lid] === true))
+          if (!lPending) {
+            var actions = leaseVisibleActions(lease)
+            if (actions.length > 0) {
+              var act = actions[Math.max(0, Math.min(actions.length - 1, leaseActionIndex))]
+              if (act === "extend") svc.extendLease(lid, panelRoot.defaultLeaseMinutes)
+              else if (act === "commit") svc.commitLease(lid)
+              else if (act === "revert") svc.revertLease(lid)
+            }
+          }
+        }
       }
       break
     }
@@ -961,6 +1110,7 @@ Panel {
     if (opened) {
       cursorActive = false
       cursorRow = cursorRows.length > 0 ? cursorRows[0] : ""
+      leaseActionIndex = 0
       nowWallMs = Date.now()
       if (panelFlick) panelFlick.contentY = 0
       if (!isPreview && svc && !_countedOpen && typeof svc.panelOpened === "function") {
@@ -1022,17 +1172,34 @@ Panel {
         panelRoot.cycleBarMetric()
       } else if (mouseButton === Qt.RightButton) {
         if (!panelRoot.isPreview && panelRoot.svc && panelRoot.canWritePresets) {
-          var next = panelRoot.svc.cyclePreset(panelRoot.effectiveTtlMinutes)
-            || (typeof Model.nextPreset === "function" ? Model.nextPreset(panelRoot.effectivePreset) : "balanced")
-          var nextIcon = typeof Model.presetIconGlyph === "function"
-            ? Model.presetIconGlyph(next)
-            : (Model.ICON_BALANCED || Model.ICON_LAPTOP)
-          var osdMsg = panelRoot.effectiveTtlMinutes > 0
-            ? strings.t("osd.presetTimed")
-                .arg(panelRoot.presetLabel(next))
-                .arg(panelRoot.ttlLabel(panelRoot.effectiveTtlMinutes))
-            : strings.t("osd.presetSwitched").arg(panelRoot.presetLabel(next))
-          panelRoot.showOsd(nextIcon, osdMsg)
+          var ttlAtClick = panelRoot.effectiveTtlMinutes
+          var target = null
+          target = typeof panelRoot.svc.cyclePowerMode === "function"
+            ? panelRoot.svc.cyclePowerMode(ttlAtClick, function(res) {
+                if (res && res.coalesced) return
+                if (res && res.ok) {
+                  var val = target && target.value
+                    ? String(target.value)
+                    : (res && res.value ? String(res.value) : panelRoot.effectivePreset)
+                  var nextIcon = typeof Model.presetIconGlyph === "function"
+                    ? Model.presetIconGlyph(val)
+                    : (Model.ICON_BALANCED || Model.ICON_LAPTOP)
+                  var osdMsg = ttlAtClick > 0
+                    ? strings.t("osd.presetTimed")
+                        .arg(panelRoot.presetLabel(val))
+                        .arg(panelRoot.formatTtlLabel(ttlAtClick))
+                    : strings.t("osd.presetSwitched").arg(panelRoot.presetLabel(val))
+                  panelRoot.showOsd(nextIcon, osdMsg)
+                } else {
+                  panelRoot.showOsd(
+                    Model.ICON_ALERT,
+                    panelRoot.controlError !== ""
+                      ? panelRoot.controlError
+                      : strings.t("error.controlFailed").arg("1")
+                  )
+                }
+              })
+            : null
         } else if (!panelRoot.isPreview) {
           panelRoot.refreshNow()
           panelRoot.showOsd(Model.ICON_REFRESH, strings.t("osd.refreshing"))
@@ -1077,7 +1244,8 @@ Panel {
       }
       onCloseRequested: panelRoot.close()
       onTabRequested: function(direction) { panelRoot.switchPanel(direction) }
-      onTextKey: function(t) {
+      onTextKey: function(t, modifiers) {
+        if (modifiers & (Qt.AltModifier | Qt.ControlModifier | Qt.MetaModifier)) return
         if (t === "r" || t === "R") panelRoot.refreshNow()
         else if (t === "1" || t === "2" || t === "3" || t === "4") {
           panelRoot.handleQuickDigit(parseInt(t, 10))
@@ -1131,6 +1299,7 @@ Panel {
                 elide: Text.ElideNone
 
                 Behavior on color {
+                  enabled: panelRoot.opened
                   ColorAnimation { duration: Style.duration(180) }
                 }
               }
@@ -1142,10 +1311,18 @@ Panel {
                 tooltip: Model.sanitizePlainText(strings.t("action.refresh"), 80)
                 hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "refresh"
                 fontFamily: panelRoot.fontFamily
-                onHovered: panelRoot.setCursor("refresh")
                 onClicked: panelRoot.refreshNow()
 
+                HoverHandler {
+                  onPointChanged: {
+                    if (hovered && moveGate.moved(refreshHeroBtn, point.position)) {
+                      panelRoot.setCursor("refresh")
+                    }
+                  }
+                }
+
                 PlainText {
+                  id: refreshGlyph
                   anchors.centerIn: parent
                   text: Model.ICON_REFRESH
                   color: refreshHeroBtn.hot ? panelRoot.accent : refreshHeroBtn.grey
@@ -1161,6 +1338,7 @@ Panel {
                     duration: Style.duration(900)
                     loops: Animation.Infinite
                     running: panelRoot.refreshing && !Style.reduceMotion && panelRoot.opened
+                    onRunningChanged: if (!running) refreshGlyph.rotation = 0
                   }
                 }
               }
@@ -1195,6 +1373,7 @@ Panel {
               PranaUi.TelemetryMeter {
                 width: parent.width
                 fraction: 0.38
+                animate: panelRoot.opened
                 fillColor: panelRoot.accent
                 foreground: panelRoot.foreground
                 accent: panelRoot.accent
@@ -1423,6 +1602,7 @@ Panel {
                 fraction: panelRoot.doctorData && panelRoot.doctorData.batCapacity !== null
                   ? panelRoot.doctorData.batCapacity / 100.0
                   : 0
+                animate: panelRoot.opened
                 fillColor: panelRoot.doctorData && panelRoot.doctorData.batCapacity !== null && panelRoot.discharging
                   ? (panelRoot.doctorData.batCapacity <= 15
                       ? panelRoot.urgent
@@ -1503,6 +1683,7 @@ Panel {
                 visible: panelRoot.pkgTempC !== null
                 width: parent.width
                 fraction: panelRoot.pkgTempC !== null ? (panelRoot.pkgTempC - 30.0) / 70.0 : 0
+                animate: panelRoot.opened
                 fillColor: panelRoot.pkgTempC !== null && panelRoot.pkgTempC >= 95
                   ? panelRoot.urgent
                   : ((panelRoot.pkgTempC !== null && panelRoot.pkgTempC >= 80)
@@ -1548,6 +1729,7 @@ Panel {
               PranaUi.TelemetryMeter {
                 width: parent.width
                 fraction: panelRoot.maxFanRpm / 5500.0
+                animate: panelRoot.opened
                 fillColor: panelRoot.maxFanRpm >= 4500
                   ? panelRoot.warningColor
                   : Util.alpha(panelRoot.foreground, 0.78)
@@ -1633,6 +1815,7 @@ Panel {
           }
 
           Column {
+            id: trendsSection
             visible: panelRoot.hasData && panelRoot.ringSamples.length >= 2
             width: parent.width
             spacing: Style.space(6)
@@ -1647,8 +1830,12 @@ Panel {
 
             PranaUi.SparklineChart {
               width: parent.width
-              samples: panelRoot.ringSamples
+              samples: (panelRoot.opened || panelRoot.isPreview) ? panelRoot.ringSamples : []
               activeMetric: panelRoot.chartMetric
+              animate: panelRoot.opened
+              hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "trends"
+              cursorIndex: panelRoot.chartMetrics.indexOf(panelRoot.chartMetric)
+              moveGate: moveGate
               wattsLabel: strings.t("chart.watts")
               tempLabel: strings.t("chart.temp")
               fansLabel: strings.t("chart.fans")
@@ -1665,7 +1852,9 @@ Panel {
               warningColor: panelRoot.warningColor
               urgentColor: panelRoot.urgent
               fontFamily: panelRoot.fontFamily
+              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(trendsSection)
               onMetricSelected: function(metric) { panelRoot.chartMetric = metric }
+              onTabHovered: function() { panelRoot.setCursor("trends") }
             }
           }
 
@@ -1696,25 +1885,36 @@ Panel {
               refWallMs: panelRoot.refWallMs
               nowWallMs: panelRoot.nowWallMs
               pendingControls: panelRoot.pendingControls
-              extendTooltip: strings.t("action.leaseExtend")
+              extendTooltip: strings.t("action.leaseExtend").arg(panelRoot.formatTtlLabel(panelRoot.defaultLeaseMinutes))
               commitTooltip: strings.t("action.leaseCommit")
               revertTooltip: strings.t("action.leaseRevert")
               reloadPolicyTooltip: strings.t("action.reloadPolicy")
               ownerManualLabel: strings.t("label.leaseOwnerManual")
               ownerPolicyLabel: strings.t("label.leaseOwnerPolicy")
+              leaseHeldLabel: strings.t("label.leaseHeld")
+              leaseExpiringLabel: strings.t("label.leaseExpiring")
               policySummaryText: panelRoot.policyRuleCount > 0
                 ? strings.tn("label.policyRules", panelRoot.policyRuleCount)
                     .arg(Commons.I18n.formatNumber(panelRoot.policyRuleCount))
                 : strings.t("label.policyNone")
               formatKnobFn: panelRoot.formatKnobLabel
               formatRemainingFn: panelRoot.formatDurationMs
+              hasCursor: panelRoot.cursorActive && (panelRoot.cursorRow === "policyReload" || panelRoot.cursorRow.indexOf("lease:") === 0)
+              cursorRowKey: panelRoot.cursorRow
+              actionCursorIndex: panelRoot.leaseActionIndex
+              moveGate: moveGate
               foreground: panelRoot.foreground
               accent: panelRoot.accent
               warningColor: panelRoot.warningColor
               urgentColor: panelRoot.urgent
               fontFamily: panelRoot.fontFamily
+              onActiveItemChanged: function(item) { panelRoot.ensureCursorVisible(item) }
+              onActionHovered: function(rowKey, actionIdx) {
+                panelRoot.leaseActionIndex = actionIdx
+                panelRoot.setCursor(rowKey)
+              }
               onExtendRequested: function(id) {
-                if (!panelRoot.isPreview && panelRoot.svc) panelRoot.svc.extendLease(id, 15)
+                if (!panelRoot.isPreview && panelRoot.svc) panelRoot.svc.extendLease(id, panelRoot.defaultLeaseMinutes)
               }
               onCommitRequested: function(id) {
                 if (!panelRoot.isPreview && panelRoot.svc) panelRoot.svc.commitLease(id)
@@ -1754,20 +1954,22 @@ Panel {
               delegate: PranaUi.SegmentedRow {
                 required property var modelData
                 required property int index
+                readonly property bool isActiveSceneRow: panelRoot.cursorActive
+                  && panelRoot.cursorRow === "scenes"
+                  && Math.floor(panelRoot.sceneCursorIndex / 4) === index
                 width: scenesSection.width
                 options: modelData
                 value: panelRoot.activeSceneName
                 busy: panelRoot.isAnyScenePending
-                hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "scenes"
-                cursorIndex: Math.floor(panelRoot.sceneCursorIndex / 4) === index
-                  ? (panelRoot.sceneCursorIndex % 4)
-                  : -1
+                hasCursor: isActiveSceneRow
+                cursorIndex: isActiveSceneRow ? (panelRoot.sceneCursorIndex % 4) : -1
+                moveGate: moveGate
                 foreground: panelRoot.foreground
                 background: panelRoot.background
                 accent: panelRoot.accent
                 fontFamily: panelRoot.fontFamily
                 fontSize: Style.font.bodySmall
-                onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(this)
+                onIsActiveSceneRowChanged: if (isActiveSceneRow) panelRoot.ensureCursorVisible(this)
                 onPicked: function(name) { panelRoot.activateScene(name) }
                 onChipHovered: function(chipIdx) {
                   panelRoot.sceneCursorIndex = index * 4 + chipIdx
@@ -1816,6 +2018,7 @@ Panel {
                 options: panelRoot.ttlOptions
                 value: String(panelRoot.selectedTtlMinutes)
                 hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "ttl"
+                moveGate: moveGate
                 foreground: panelRoot.foreground
                 background: panelRoot.background
                 accent: panelRoot.accent
@@ -1842,6 +2045,7 @@ Panel {
               lockedTooltip: strings.t("control.lockedTooltip")
               busy: panelRoot.isPending("preset") || panelRoot.isPending("profile") || panelRoot.isPending("platform_profile")
               hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "preset"
+              moveGate: moveGate
               foreground: panelRoot.foreground
               background: panelRoot.background
               accent: panelRoot.accent
@@ -1997,6 +2201,7 @@ Panel {
                   locked: !kbdRow.kbdWritable
                   lockedTooltip: strings.t("control.lockedTooltip")
                   busy: panelRoot.isPending("kbd_backlight")
+                  moveGate: moveGate
                   foreground: panelRoot.foreground
                   background: panelRoot.background
                   accent: panelRoot.accent
@@ -2062,6 +2267,7 @@ Panel {
 
                 PanelSlider {
                   id: kbdSlider
+                  property bool _dragArmed: false
                   width: parent.width
                   bar: panelRoot.bar
                   enabled: kbdRow.kbdWritable && !panelRoot.isPending("kbd_backlight")
@@ -2076,13 +2282,35 @@ Panel {
                   fillColor: panelRoot.accent
                   knobColor: panelRoot.foreground
                   tickColor: panelRoot.background
-                  onReleased: function(v) { panelRoot.applyKbdLevel(Math.round(v)) }
+                  onDraggingChanged: if (dragging) _dragArmed = true
+                  onMoved: if (!dragging) { _dragArmed = false; liveValue = value }
+                  onReleased: function(v) {
+                    if (!_dragArmed) {
+                      liveValue = value
+                      return
+                    }
+                    _dragArmed = false
+                    panelRoot.applyKbdLevel(Math.round(v))
+                  }
+
+                  Item {
+                    anchors.fill: parent
+                    z: 1
+                    WheelScroll {
+                      flickable: panelFlick
+                      gate: moveGate
+                    }
+                  }
                 }
               }
 
               HoverHandler {
                 id: kbdHover
-                onHoveredChanged: if (hovered) panelRoot.setCursor("kbd")
+                onPointChanged: {
+                  if (hovered && moveGate.moved(kbdRow, point.position)) {
+                    panelRoot.setCursor("kbd")
+                  }
+                }
               }
 
               PanelToolTip {
@@ -2153,6 +2381,7 @@ Panel {
 
                 PanelSlider {
                   id: chargeStartSlider
+                  property bool _dragArmed: false
                   visible: chargeStartRow.startWritable
                   width: parent.width
                   bar: panelRoot.bar
@@ -2166,15 +2395,35 @@ Panel {
                   fillColor: panelRoot.accent
                   knobColor: panelRoot.foreground
                   tickColor: panelRoot.background
+                  onDraggingChanged: if (dragging) _dragArmed = true
+                  onMoved: if (!dragging) { _dragArmed = false; liveValue = value }
                   onReleased: function(v) {
+                    if (!_dragArmed) {
+                      liveValue = value
+                      return
+                    }
+                    _dragArmed = false
                     panelRoot.applyChargeThreshold("start", Math.round(v / 5) * 5)
+                  }
+
+                  Item {
+                    anchors.fill: parent
+                    z: 1
+                    WheelScroll {
+                      flickable: panelFlick
+                      gate: moveGate
+                    }
                   }
                 }
               }
 
               HoverHandler {
                 id: chargeStartHover
-                onHoveredChanged: if (hovered) panelRoot.setCursor("chargeStart")
+                onPointChanged: {
+                  if (hovered && moveGate.moved(chargeStartRow, point.position)) {
+                    panelRoot.setCursor("chargeStart")
+                  }
+                }
               }
 
               PanelToolTip {
@@ -2245,6 +2494,7 @@ Panel {
 
                 PanelSlider {
                   id: chargeEndSlider
+                  property bool _dragArmed: false
                   visible: chargeEndRow.endWritable
                   width: parent.width
                   bar: panelRoot.bar
@@ -2258,15 +2508,35 @@ Panel {
                   fillColor: panelRoot.accent
                   knobColor: panelRoot.foreground
                   tickColor: panelRoot.background
+                  onDraggingChanged: if (dragging) _dragArmed = true
+                  onMoved: if (!dragging) { _dragArmed = false; liveValue = value }
                   onReleased: function(v) {
+                    if (!_dragArmed) {
+                      liveValue = value
+                      return
+                    }
+                    _dragArmed = false
                     panelRoot.applyChargeThreshold("end", Math.round(v / 5) * 5)
+                  }
+
+                  Item {
+                    anchors.fill: parent
+                    z: 1
+                    WheelScroll {
+                      flickable: panelFlick
+                      gate: moveGate
+                    }
                   }
                 }
               }
 
               HoverHandler {
                 id: chargeEndHover
-                onHoveredChanged: if (hovered) panelRoot.setCursor("chargeEnd")
+                onPointChanged: {
+                  if (hovered && moveGate.moved(chargeEndRow, point.position)) {
+                    panelRoot.setCursor("chargeEnd")
+                  }
+                }
               }
 
               PanelToolTip {
@@ -2337,6 +2607,7 @@ Panel {
               value: panelRoot.effectiveAudioMode
               busy: panelRoot.isPending("audio_mode")
               hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "audio"
+              moveGate: moveGate
               foreground: panelRoot.foreground
               background: panelRoot.background
               accent: panelRoot.accent
@@ -2447,9 +2718,10 @@ Panel {
                 delegate: PlainText {
                   required property var modelData
                   width: contentCol.width
-                  text: strings.t("label.clientRow")
-                    .arg(modelData.comm)
-                    .arg(Commons.I18n.formatNumber(modelData.pid))
+                  text: Model.formatTemplate(
+                    strings.t("label.clientRow"),
+                    [modelData.comm, Commons.I18n.formatNumber(modelData.pid)]
+                  )
                   color: panelRoot.foreground
                   font.family: panelRoot.fontFamily
                   font.pixelSize: Style.font.caption

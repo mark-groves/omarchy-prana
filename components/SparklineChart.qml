@@ -35,8 +35,13 @@ Column {
   property color warningColor: Commons.Color.warning
   property color urgentColor: Commons.Color.urgent
   property string fontFamily: Style.font.family
+  property bool animate: true
+  property bool hasCursor: false
+  property int cursorIndex: -1
+  property var moveGate: null
 
   signal metricSelected(string metric)
+  signal tabHovered(int index)
 
   readonly property var sampleList: samples && typeof samples.length === "number" ? samples : []
   readonly property int sampleCount: sampleList.length
@@ -226,21 +231,29 @@ Column {
         delegate: BorderSurface {
           id: tabPill
           required property string modelData
+          required property int index
           readonly property bool isSelected: chart.activeMetric === modelData
+          readonly property bool isCursorTab: chart.hasCursor
+            && (chart.cursorIndex >= 0 ? chart.cursorIndex === index : isSelected)
 
           implicitWidth: tabText.implicitWidth + Style.space(10)
           implicitHeight: tabText.implicitHeight + Style.space(4)
           radius: Style.cornerRadius
-          color: isSelected
-            ? Style.selectedFillFor(chart.foreground, chart.accent)
-            : (tabMouse.containsMouse ? Style.hoverFillFor(chart.foreground, chart.accent) : "transparent")
-          borderSpec: isSelected
-            ? Border.controlSpec("selected", chart.foreground, chart.accent)
-            : (tabMouse.containsMouse
-                ? Border.controlSpec("hover-cursor", chart.foreground, chart.accent)
-                : Border.controlSpec("normal", chart.foreground, chart.accent))
+          color: isCursorTab
+            ? Style.hoverFillFor(chart.foreground, chart.accent)
+            : (isSelected
+                ? Style.selectedFillFor(chart.foreground, chart.accent)
+                : (tabMouse.containsMouse ? Style.hoverFillFor(chart.foreground, chart.accent) : "transparent"))
+          borderSpec: isCursorTab
+            ? Border.controlSpec("hover-cursor", chart.foreground, chart.accent)
+            : (isSelected
+                ? Border.controlSpec("selected", chart.foreground, chart.accent)
+                : (tabMouse.containsMouse
+                    ? Border.controlSpec("hover-cursor", chart.foreground, chart.accent)
+                    : Border.controlSpec("normal", chart.foreground, chart.accent)))
 
           Behavior on color {
+            enabled: chart.animate
             ColorAnimation { duration: Style.duration(120) }
           }
 
@@ -265,6 +278,14 @@ Column {
             onClicked: {
               chart.activeMetric = tabPill.modelData
               chart.metricSelected(tabPill.modelData)
+            }
+          }
+
+          HoverHandler {
+            onPointChanged: {
+              if (hovered && (!chart.moveGate || chart.moveGate.moved(tabPill, point.position))) {
+                chart.tabHovered(tabPill.index)
+              }
             }
           }
         }
@@ -342,6 +363,7 @@ Column {
           opacity: chart.hoveredIndex < 0 || chart.hoveredIndex === colItem.index ? 0.92 : 0.55
 
           Behavior on height {
+            enabled: chart.animate
             NumberAnimation {
               duration: Style.duration(160)
               easing.type: Easing.OutCubic
@@ -349,6 +371,7 @@ Column {
           }
 
           Behavior on color {
+            enabled: chart.animate
             ColorAnimation { duration: Style.duration(140) }
           }
         }

@@ -219,6 +219,26 @@ function clampDefaultLeaseMinutes(value) {
   return Math.max(5, Math.min(240, Math.floor(parsed)))
 }
 
+// Builds 4 sorted unique TTL buckets starting with 0 (Permanent) and always
+// including the user's clamped defaultLeaseMinutes setting.
+function buildTtlBuckets(defaultMinutes) {
+  var def = clampDefaultLeaseMinutes(defaultMinutes)
+  var buckets = [15, 30, 60]
+  if (buckets.indexOf(def) === -1) {
+    if (def < 15) {
+      buckets[0] = def
+    } else {
+      buckets[1] = def
+    }
+  }
+  var unique = []
+  for (var i = 0; i < buckets.length; i++) {
+    if (unique.indexOf(buckets[i]) === -1) unique.push(buckets[i])
+  }
+  unique.sort(function(a, b) { return a - b })
+  return [0].concat(unique)
+}
+
 function normalizeBarMetric(value) {
   var key = sanitizePlainText(value, 24).toLowerCase()
   return ALLOWED_BAR_METRICS[key] ? key : "off"
@@ -294,10 +314,37 @@ function formatProfileSummary(profile, eppSummary) {
   return p || e || ""
 }
 
+// Single-pass positional placeholder substitution (%1, %2, ...) so dynamic text
+// containing "%2" can never be expanded by a subsequent argument.
+function formatTemplate(template, args) {
+  var tpl = template === undefined || template === null ? "" : String(template)
+  if (!Array.isArray(args) || args.length === 0) return tpl
+  return tpl.replace(/%([1-9]\d*)/g, function(match, numStr) {
+    var idx = parseInt(numStr, 10) - 1
+    if (idx < 0 || idx >= args.length) return match
+    var val = args[idx]
+    return val === undefined || val === null ? "" : String(val)
+  })
+}
+
 function nextPreset(currentPreset) {
   var idx = PRESET_CYCLE_ORDER.indexOf(currentPreset)
   if (idx === -1) return "balanced"
   return PRESET_CYCLE_ORDER[(idx + 1) % PRESET_CYCLE_ORDER.length]
+}
+
+function nextProfileChoice(currentProfile, choices) {
+  if (!Array.isArray(choices) || choices.length === 0) return ""
+  var list = []
+  for (var i = 0; i < choices.length; i++) {
+    if (typeof choices[i] === "string" && choices[i].length > 0 && list.indexOf(choices[i]) === -1) {
+      list.push(choices[i])
+    }
+  }
+  if (list.length === 0) return ""
+  var idx = list.indexOf(currentProfile)
+  if (idx === -1) return list[0]
+  return list[(idx + 1) % list.length]
 }
 
 function nextBarMetric(currentMetric) {
@@ -373,7 +420,8 @@ function leaseRemainingMs(lease, refMonotonicNs, refWallMs, nowWallMs) {
     : (typeof lease.expiresMonotonicNs === "number" && isFinite(lease.expiresMonotonicNs)
         ? lease.expiresMonotonicNs
         : null)
-  if (expiresAtNs === null) return 0
+  if (lease.conditionHeld === true && (expiresAtNs === null || expiresAtNs <= 0)) return null
+  if (expiresAtNs === null || expiresAtNs <= 0) return 0
   if (typeof refMonotonicNs !== "number" || !isFinite(refMonotonicNs) || refMonotonicNs <= 0) {
     var created = typeof lease.createdAtNs === "number" && isFinite(lease.createdAtNs)
       ? lease.createdAtNs
@@ -433,7 +481,7 @@ function barMetricData(metricMode, doctor, leases, refMonotonicNs, refWallMs, no
         || (typeof l.expiresMonotonicNs === "number" && isFinite(l.expiresMonotonicNs))
       if (!hasExpiry) continue
       var rem = leaseRemainingMs(l, refMonotonicNs, refWallMs, nowWallMs)
-      if (minMs === null || rem < minMs) minMs = rem
+      if (rem !== null && rem > 0 && (minMs === null || rem < minMs)) minMs = rem
     }
     return { kind: "lease", remainingMs: minMs, visible: minMs !== null && minMs > 0 }
   }
@@ -655,7 +703,7 @@ function parseAudioStatus(raw) {
   return {
     activeMode: activeMode,
     availableModes: availableModes,
-    backend: sanitizePlainText(data.audio_backend || "", 32),
+    backend: sanitizePlainText(data.backend_label || data.audio_backend || "", 32),
     noSuspendInstalled: data.no_suspend_installed === true,
     quadAmpReady: data.quad_amp_ready === true,
     ready: data.ready === true && availableModes.length > 0
@@ -836,7 +884,7 @@ function parseStatus(raw) {
     audio: {
       activeMode: audioActive,
       availableModes: audioModes,
-      backend: sanitizePlainText(data.audio_backend || "", 32),
+      backend: sanitizePlainText(data.audio_backend_label || data.audio_backend || "", 32),
       restartFree: data.audio_restart_free === true,
       noSuspendInstalled: data.audio_restart_free === true,
       quadAmpReady: data.audio_quad_amp_ready === true,
@@ -848,6 +896,7 @@ function parseStatus(raw) {
       dgpuStatus: dgpuStatus,
       powerControl: dgpuPowerControl,
       unreadablePids: nonNegInt(data.dgpu_unreadable_pids),
+      observabilityGap: sanitizePlainText(data.dgpu_observability_gap || data.observability_gap || "", 140),
       clients: clients,
       totalClients: totalClients,
       overflowCount: overflowCount,
@@ -964,7 +1013,20 @@ function parseWatchSample(sampleObj) {
     usbPdUnderpowered: data.usb_pd_underpowered === true || hasUnderpoweredAlert,
     pkgThrottleCountDelta: pkgThrottle,
     coreThrottleCountDelta: coreThrottle,
-    alerts: alerts
+    alerts: alerts,
+    _present: {
+      usbPdUnderpowered: Object.prototype.hasOwnProperty.call(data, "usb_pd_underpowered") || Array.isArray(data.alerts),
+      usbPdPowerUw: Object.prototype.hasOwnProperty.call(data, "usb_pd_power_uw"),
+      usbPdNegotiatedMaxUw: Object.prototype.hasOwnProperty.call(data, "usb_pd_negotiated_max_uw"),
+      activePreset: Object.prototype.hasOwnProperty.call(data, "active_preset"),
+      fan1Rpm: Object.prototype.hasOwnProperty.call(data, "fan1_rpm"),
+      fan2Rpm: Object.prototype.hasOwnProperty.call(data, "fan2_rpm"),
+      observabilityGap: Object.prototype.hasOwnProperty.call(data, "dgpu_observability_gap"),
+      platformProfile: Object.prototype.hasOwnProperty.call(data, "platform_profile"),
+      cpuEpp: Object.prototype.hasOwnProperty.call(data, "cpu_epp"),
+      batteryPowerUw: Object.prototype.hasOwnProperty.call(data, "battery_power_uw"),
+      pkgTempMc: Object.prototype.hasOwnProperty.call(data, "pkg_temp_mc")
+    }
   }
 }
 
@@ -980,6 +1042,13 @@ function mergeSampleIntoState(state, sample) {
     return { doctor: prevDoc, ctl: prevCtl, audio: prevAudio, gpu: prevGpu }
   }
 
+  function hasField(presentKey, propKey) {
+    if (sample._present && typeof sample._present === "object") {
+      return sample._present[presentKey] === true
+    }
+    return Object.prototype.hasOwnProperty.call(sample, propKey)
+  }
+
   var sampleUnderpowered = false
   if (Array.isArray(sample.alerts)) {
     for (var i = 0; i < sample.alerts.length; i++) {
@@ -989,6 +1058,12 @@ function mergeSampleIntoState(state, sample) {
       }
     }
   }
+
+  var hasUnderpowered = hasField("usbPdUnderpowered", "usbPdUnderpowered") ||
+    (!sample._present && Array.isArray(sample.alerts))
+  var nextUnderpowered = hasUnderpowered
+    ? (sample.usbPdUnderpowered === true || sampleUnderpowered)
+    : (prevDoc ? prevDoc.usbPdUnderpowered === true : false)
 
   var batStatus = sample.batteryStatus || (prevDoc ? prevDoc.batStatus : "")
   var batPct = sample.batteryPct !== null && sample.batteryPct !== undefined
@@ -1013,36 +1088,38 @@ function mergeSampleIntoState(state, sample) {
     discharging: batStatus === "Discharging",
     batCapacity: batPct,
     batHealthX10: prevDoc ? prevDoc.batHealthX10 : null,
-    batPowerUw: sample.batteryPowerUw !== null && sample.batteryPowerUw !== undefined
-      ? sample.batteryPowerUw
+    batPowerUw: hasField("batteryPowerUw", "batteryPowerUw")
+      ? (sample.batteryPowerUw !== undefined ? sample.batteryPowerUw : null)
       : (prevDoc ? prevDoc.batPowerUw : null),
     batStatus: batStatus,
     chargeType: prevDoc ? (prevDoc.chargeType || "") : "",
     chargeStartThreshold: prevDoc ? prevDoc.chargeStartThreshold : null,
     chargeEndThreshold: prevDoc ? prevDoc.chargeEndThreshold : null,
-    usbPdPowerUw: sample.usbPdPowerUw !== null && sample.usbPdPowerUw !== undefined
-      ? sample.usbPdPowerUw
+    usbPdPowerUw: hasField("usbPdPowerUw", "usbPdPowerUw")
+      ? (sample.usbPdPowerUw !== undefined ? sample.usbPdPowerUw : null)
       : (prevDoc ? prevDoc.usbPdPowerUw : null),
-    usbPdNegotiatedMaxUw: sample.usbPdNegotiatedMaxUw !== null && sample.usbPdNegotiatedMaxUw !== undefined
-      ? sample.usbPdNegotiatedMaxUw
+    usbPdNegotiatedMaxUw: hasField("usbPdNegotiatedMaxUw", "usbPdNegotiatedMaxUw")
+      ? (sample.usbPdNegotiatedMaxUw !== undefined ? sample.usbPdNegotiatedMaxUw : null)
       : (prevDoc ? prevDoc.usbPdNegotiatedMaxUw : null),
-    usbPdUnderpowered: sampleUnderpowered ? true : (prevDoc ? prevDoc.usbPdUnderpowered === true : false),
+    usbPdUnderpowered: nextUnderpowered,
     daemonRunning: true,
     daemonActiveLeases: prevDoc ? prevDoc.daemonActiveLeases : null,
-    pkgTempMc: sample.pkgTempMc !== null && sample.pkgTempMc !== undefined
-      ? sample.pkgTempMc
+    pkgTempMc: hasField("pkgTempMc", "pkgTempMc")
+      ? (sample.pkgTempMc !== undefined ? sample.pkgTempMc : null)
       : (prevDoc ? prevDoc.pkgTempMc : null),
     effectivePl1Uw: prevDoc ? prevDoc.effectivePl1Uw : null,
     thermaldClamp: prevDoc ? prevDoc.thermaldClamp === true : false,
     ppdProfile: prevDoc ? (prevDoc.ppdProfile || "") : "",
     ppdDrift: prevDoc ? prevDoc.ppdDrift === true : false,
-    fan1Rpm: sample.fan1Rpm !== null && sample.fan1Rpm !== undefined
-      ? sample.fan1Rpm
+    fan1Rpm: hasField("fan1Rpm", "fan1Rpm")
+      ? (sample.fan1Rpm !== undefined ? sample.fan1Rpm : null)
       : (prevDoc ? prevDoc.fan1Rpm : null),
-    fan2Rpm: sample.fan2Rpm !== null && sample.fan2Rpm !== undefined
-      ? sample.fan2Rpm
+    fan2Rpm: hasField("fan2Rpm", "fan2Rpm")
+      ? (sample.fan2Rpm !== undefined ? sample.fan2Rpm : null)
       : (prevDoc ? prevDoc.fan2Rpm : null),
-    profile: sample.platformProfile || (prevDoc ? prevDoc.profile : ""),
+    profile: hasField("platformProfile", "platformProfile")
+      ? (sample.platformProfile || "")
+      : (prevDoc ? prevDoc.profile : ""),
     dgpuStatus: dgpuStatus,
     okCount: prevDoc ? prevDoc.okCount : 0,
     warnCount: prevDoc ? prevDoc.warnCount : 0,
@@ -1061,12 +1138,18 @@ function mergeSampleIntoState(state, sample) {
       camera: prevCtl.camera,
       fnLock: prevCtl.fnLock,
       usbCharging: prevCtl.usbCharging,
-      profile: sample.platformProfile || prevCtl.profile,
+      profile: hasField("platformProfile", "platformProfile")
+        ? (sample.platformProfile || "")
+        : prevCtl.profile,
       profileChoices: prevCtl.profileChoices,
-      activePreset: sample.activePreset || prevCtl.activePreset,
+      activePreset: hasField("activePreset", "activePreset")
+        ? (sample.activePreset || "")
+        : prevCtl.activePreset,
       presetChoices: prevCtl.presetChoices,
       supportsPresets: prevCtl.supportsPresets,
-      eppSummary: sample.cpuEpp || prevCtl.eppSummary,
+      eppSummary: hasField("cpuEpp", "cpuEpp")
+        ? (sample.cpuEpp || "")
+        : prevCtl.eppSummary,
       kbdBrightness: prevCtl.kbdBrightness,
       kbdMaxBrightness: prevCtl.kbdMaxBrightness,
       chargeStartThreshold: prevCtl.chargeStartThreshold,
@@ -1084,7 +1167,9 @@ function mergeSampleIntoState(state, sample) {
     unreadablePids: sample.dgpuUnreadablePids !== undefined
       ? nonNegInt(sample.dgpuUnreadablePids)
       : (prevGpu ? prevGpu.unreadablePids : 0),
-    observabilityGap: sample.dgpuObservabilityGap || (prevGpu ? (prevGpu.observabilityGap || "") : ""),
+    observabilityGap: hasField("observabilityGap", "dgpuObservabilityGap")
+      ? (sample.dgpuObservabilityGap || "")
+      : (prevGpu ? (prevGpu.observabilityGap || "") : ""),
     clients: Array.isArray(sample.dgpuClients) ? sample.dgpuClients : [],
     totalClients: nonNegInt(sample.dgpuClientCount),
     overflowCount: nonNegInt(sample.dgpuOverflowCount),
@@ -1221,15 +1306,66 @@ function parseDaemonPolicyStatus(raw) {
 
 function parseDaemonPolicyReload(raw) {
   var data = safeJsonParse(raw, MAX_DAEMON_JSON_BYTES)
-  if (!data || data.ok === false) return null
+  if (!data) return null
+  var hasPolicyField = (
+    Object.prototype.hasOwnProperty.call(data, "policy_path") ||
+    Object.prototype.hasOwnProperty.call(data, "path") ||
+    Object.prototype.hasOwnProperty.call(data, "loaded") ||
+    Object.prototype.hasOwnProperty.call(data, "reloaded") ||
+    Object.prototype.hasOwnProperty.call(data, "load_error") ||
+    Object.prototype.hasOwnProperty.call(data, "rule_count") ||
+    Object.prototype.hasOwnProperty.call(data, "rules_count") ||
+    Object.prototype.hasOwnProperty.call(data, "rules")
+  )
+  if (typeof data.ok !== "boolean" && !hasPolicyField) return null
   var countRaw = data.rule_count !== undefined ? data.rule_count : data.rules_count
+  var errRaw = ""
+  if (typeof data.error === "string") {
+    errRaw = data.error
+  } else if (data.error && typeof data.error === "object") {
+    errRaw = data.error.message || data.error.code || ""
+  } else if (typeof data.load_error === "string") {
+    errRaw = data.load_error
+  }
   return {
+    ok: data.ok === true,
     policyPath: sanitizePlainText(data.policy_path || data.path || "", 200),
     loaded: data.loaded === true || data.reloaded === true,
-    loadError: sanitizePlainText(data.error || data.load_error || "", 140),
+    loadError: sanitizePlainText(errRaw || data.load_error || "", 140),
     ruleCount: nonNegInt(countRaw),
     rules: _parsePolicyRules(data.rules)
   }
+}
+
+function extractDaemonRpcError(data, fallbackErr) {
+  if (data && typeof data === "object") {
+    if (typeof data.error === "string" && data.error.trim().length > 0) {
+      var directErr = sanitizePlainText(data.error, 140)
+      if (directErr.length > 0) return directErr
+    }
+    if (data.error && typeof data.error === "object" && (data.error.message || data.error.code)) {
+      var objErr = sanitizePlainText(data.error.message || data.error.code, 140)
+      if (objErr.length > 0) return objErr
+    }
+    if (
+      data.rollback &&
+      typeof data.rollback === "object" &&
+      typeof data.rollback.error === "string" &&
+      data.rollback.error.trim().length > 0
+    ) {
+      var rbErr = sanitizePlainText(data.rollback.error, 140)
+      if (rbErr.length > 0) return rbErr
+    }
+    if (typeof data.load_error === "string" && data.load_error.trim().length > 0) {
+      var loadErr = sanitizePlainText(data.load_error, 140)
+      if (loadErr.length > 0) return loadErr
+    }
+  }
+  if (fallbackErr !== undefined && fallbackErr !== null) {
+    var fb = sanitizePlainText(fallbackErr, 140)
+    if (fb.length > 0) return fb
+  }
+  return "daemon request failed"
 }
 
 function parseDaemonEvent(raw) {
@@ -1439,16 +1575,21 @@ function nextKbdLevel(current, maxLevel) {
   return (cur + 1) % (cap + 1)
 }
 
+function canonicalChargeThresholdKnob(kind) {
+  if (kind === "start" || kind === "charge-start-threshold") return "charge_control_start_threshold"
+  if (kind === "end" || kind === "charge-end-threshold") return "charge_control_end_threshold"
+  return null
+}
+
 function buildChargeThresholdCommand(binary, kind, percent) {
   var bin = resolveBinary(binary)
-  var isStart = kind === "start" || kind === "charge-start-threshold"
-  var isEnd = kind === "end" || kind === "charge-end-threshold"
-  if (!isStart && !isEnd) return null
+  var knob = canonicalChargeThresholdKnob(kind)
+  if (!knob) return null
   if (percent === undefined || percent === null || typeof percent === "boolean") return null
   if (typeof percent === "string" && percent.trim() === "") return null
   var p = Number(percent)
   if (!isFinite(p) || Math.floor(p) !== p) return null
-  if (isStart) {
+  if (knob === "charge_control_start_threshold") {
     if (p < 0 || p > 99) return null
     return [bin, "ctl", "charge-start-threshold", String(p), "--json"]
   }

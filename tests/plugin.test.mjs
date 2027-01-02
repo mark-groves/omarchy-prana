@@ -627,26 +627,48 @@ test("Service.qml and Panel.qml uphold multi-kind IPC, process safety, and Keybo
     "ShellIpc must not declare custom properties"
   )
 
-  // Service.qml captures stderr on processes, enforces watchdog timeouts, coalesces
-  // overlapping refreshes via refreshPending, and speaks to the daemon over Socket.
+  // Service.qml captures stderr on processes, enforces watchdog timeouts + runId checks,
+  // coalesces overlapping refreshes via refreshPending, and uses per-RPC Socket isolation.
   const procBlocks = extractBlocks(serviceFile.content, "Process")
-  assert.ok(procBlocks.length > 0, "Service.qml must define Process runners")
+  assert.ok(procBlocks.length >= 8, "Service.qml must define all Process runners")
   for (let i = 0; i < procBlocks.length; i++) {
     assert.match(
       procBlocks[i],
       /\bstderr\s*:/,
       `Service.qml Process block #${i + 1} must capture stderr`
     )
+    assert.match(
+      procBlocks[i],
+      /\bactiveRunId\b/,
+      `Service.qml Process block #${i + 1} must guard async callbacks with activeRunId`
+    )
+  }
+  for (const wd of ["statusWatchdogTimer", "doctorWatchdogTimer", "ctlWatchdogTimer", "audioWatchdogTimer", "gpuWatchdogTimer", "profileListWatchdogTimer", "mutationWatchdogTimer", "readOnlyWatchdogTimer"]) {
+    assert.match(serviceCode, new RegExp(`\\bid\\s*:\\s*${wd}\\b`), `Service.qml missing watchdog ${wd}`)
   }
   assert.match(serviceCode, /\bTimer\s*\{/, "Service.qml must include watchdog Timer(s)")
   assert.match(serviceCode, /error\.timeout/, "Service.qml must surface error.timeout on watchdog expiry")
   assert.match(serviceCode, /\b_?refreshPending\b/, "Service.qml must track refreshPending")
   assert.match(serviceCode, /\bSocket\s*\{/, "Service.qml must include a Quickshell Socket daemon client")
+  assert.match(serviceCode, /\bid\s*:\s*rpcSocketComponent\b/, "Service.qml must instantiate fresh per-RPC Socket via rpcSocketComponent")
+  assert.match(serviceCode, /Component\.onCompleted:\s*\{[\s\S]*?Qt\.callLater\(/, "Service.qml must defer initial probe via Qt.callLater")
+  assert.equal(
+    /parsed\.unreadablePids === 0 && root\.gpuData\.unreadablePids > 0/.test(serviceCode),
+    false,
+    "Service.qml must not latch stale non-zero unreadablePids when new count is 0"
+  )
   assert.match(
     serviceCode,
     /\bModel\.resolveDaemonSocketPaths\s*\(/,
     "Service.qml must resolve daemon socket candidates via Model.resolveDaemonSocketPaths"
   )
+
+  // Panel.qml closes animation churn while hidden, guards sliders from wheel mutation,
+  // and formats client rows in a single pass.
+  assert.match(panelCode, /\banimate\s*:\s*panelRoot\.opened\b/, "Panel.qml must bind animate: panelRoot.opened")
+  assert.match(panelCode, /\b_dragArmed\b/, "Panel.qml must guard PanelSlider releases against wheel mutation")
+  assert.match(panelCode, /\bModel\.formatTemplate\s*\(/, "Panel.qml must use single-pass Model.formatTemplate for untrusted client rows")
+  assert.match(panelCode, /Qt\.AltModifier\s*\|\s*Qt\.ControlModifier\s*\|\s*Qt\.MetaModifier/, "Panel.qml onTextKey must ignore modifier chords")
 })
 
 test("i18n catalogs are valid and match every key referenced across all QML files", () => {

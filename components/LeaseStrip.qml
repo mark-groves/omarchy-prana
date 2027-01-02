@@ -22,9 +22,15 @@ Column {
   property string reloadPolicyTooltip: ""
   property string ownerManualLabel: "Manual"
   property string ownerPolicyLabel: "Policy"
+  property string leaseHeldLabel: "Held by policy"
+  property string leaseExpiringLabel: "Expiring…"
   property string policySummaryText: ""
   property var formatKnobFn: null
   property var formatRemainingFn: null
+  property bool hasCursor: false
+  property string cursorRowKey: ""
+  property int actionCursorIndex: 0
+  property var moveGate: null
   property color foreground: Commons.Color.popups.text
   property color accent: Commons.Color.accent
   property color warningColor: Commons.Color.warning
@@ -35,6 +41,8 @@ Column {
   signal commitRequested(int leaseId)
   signal revertRequested(int leaseId)
   signal reloadPolicyRequested()
+  signal actionHovered(string rowKey, int actionIdx)
+  signal activeItemChanged(Item item)
 
   readonly property var leaseList: leases && typeof leases.length === "number" ? leases : []
   readonly property bool hasPolicy: !!(policyStatus && (policyStatus.loaded === true || policyStatus.ruleCount > 0))
@@ -43,6 +51,11 @@ Column {
     if (!lease) return 0
     if (typeof Model.leaseRemainingMs === "function") {
       return Model.leaseRemainingMs(lease, strip.refMonotonicNs, strip.refWallMs, strip.nowWallMs)
+    }
+    var hasExpiry = (lease.expiresAtNs !== null && lease.expiresAtNs !== undefined && Number(lease.expiresAtNs) > 0)
+      || (lease.expiresMonotonicNs !== null && lease.expiresMonotonicNs !== undefined && Number(lease.expiresMonotonicNs) > 0)
+    if (lease.conditionHeld === true && !hasExpiry) {
+      return null
     }
     var ms = Number(lease.remainingMs)
     return isFinite(ms) && ms > 0 ? ms : 0
@@ -92,15 +105,28 @@ Column {
       id: leaseCard
       required property var modelData
       readonly property int leaseId: modelData && modelData.id !== undefined ? Number(modelData.id) : 0
-      readonly property double remMs: strip.remainingMsFor(modelData)
+      readonly property string cardKey: "lease:" + leaseId
+      readonly property bool _hasExpiry: !!(modelData && (
+        (modelData.expiresAtNs !== null && modelData.expiresAtNs !== undefined && Number(modelData.expiresAtNs) > 0)
+        || (modelData.expiresMonotonicNs !== null && modelData.expiresMonotonicNs !== undefined && Number(modelData.expiresMonotonicNs) > 0)
+      ))
+      readonly property bool isConditionHeldOnly: !!(modelData && modelData.conditionHeld === true && !_hasExpiry)
+      readonly property var remMs: isConditionHeldOnly ? null : strip.remainingMsFor(modelData)
+      readonly property bool canExtend: !isConditionHeldOnly && remMs !== null && remMs !== undefined && Number(remMs) > 0
       readonly property bool pending: strip.isLeasePending(leaseId)
-      readonly property bool expiringSoon: remMs > 0 && remMs < 60000
+      readonly property bool expiringSoon: !isConditionHeldOnly && remMs !== null && remMs !== undefined && Number(remMs) < 60000
+      readonly property var visibleActions: canExtend ? ["extend", "commit", "revert"] : ["commit", "revert"]
+      readonly property bool cardHasCursor: strip.hasCursor && strip.cursorRowKey === cardKey
+      readonly property string focusedAction: cardHasCursor
+        ? visibleActions[Math.max(0, Math.min(visibleActions.length - 1, strip.actionCursorIndex))]
+        : ""
+      onCardHasCursorChanged: if (cardHasCursor) strip.activeItemChanged(leaseCard)
 
       width: strip.width
       implicitHeight: Math.max(leaseInfo.implicitHeight, leaseActions.implicitHeight) + Style.space(12)
       radius: Style.cornerRadius
       color: Style.normalFillFor(strip.foreground, strip.accent)
-      borderSpec: Border.controlSpec("normal", strip.foreground, strip.accent)
+      borderSpec: Border.controlSpec(cardHasCursor ? "hover-cursor" : "normal", strip.foreground, strip.accent)
       opacity: pending ? 0.68 : 1.0
 
       Behavior on opacity {
@@ -164,7 +190,9 @@ Column {
 
           PlainText {
             anchors.verticalCenter: parent.verticalCenter
-            text: strip.remainingLabel(leaseCard.remMs)
+            text: leaseCard.isConditionHeldOnly || leaseCard.remMs === null || leaseCard.remMs === undefined
+              ? strip.leaseHeldLabel
+              : (Number(leaseCard.remMs) <= 0 ? strip.leaseExpiringLabel : strip.remainingLabel(leaseCard.remMs))
             color: leaseCard.expiringSoon ? strip.warningColor : Util.alpha(strip.foreground, 0.72)
             font.family: strip.fontFamily
             font.pixelSize: Style.font.caption
@@ -182,34 +210,68 @@ Column {
         spacing: Style.space(2)
 
         PanelActionButton {
+          id: extendBtn
+          visible: leaseCard.canExtend
           iconText: Model.ICON_EXTEND || "\u{F0415}"
           foreground: strip.foreground
           fontFamily: strip.fontFamily
           fontSize: Style.font.iconSmall
-          enabled: !leaseCard.pending
+          enabled: !leaseCard.pending && leaseCard.canExtend
+          hasCursor: leaseCard.focusedAction === "extend"
           tooltipText: Model.sanitizePlainText(strip.extendTooltip, 160)
           onClicked: strip.extendRequested(leaseCard.leaseId)
+
+          HoverHandler {
+            onPointChanged: {
+              if (hovered && (!strip.moveGate || strip.moveGate.moved(extendBtn, point.position))) {
+                var idx = leaseCard.visibleActions.indexOf("extend")
+                if (idx >= 0) strip.actionHovered(leaseCard.cardKey, idx)
+              }
+            }
+          }
         }
 
         PanelActionButton {
+          id: commitBtn
           iconText: Model.ICON_COMMIT || "\u{F012C}"
           foreground: strip.foreground
           fontFamily: strip.fontFamily
           fontSize: Style.font.iconSmall
           enabled: !leaseCard.pending
+          hasCursor: leaseCard.focusedAction === "commit"
           tooltipText: Model.sanitizePlainText(strip.commitTooltip, 160)
           onClicked: strip.commitRequested(leaseCard.leaseId)
+
+          HoverHandler {
+            onPointChanged: {
+              if (hovered && (!strip.moveGate || strip.moveGate.moved(commitBtn, point.position))) {
+                var idx = leaseCard.visibleActions.indexOf("commit")
+                if (idx >= 0) strip.actionHovered(leaseCard.cardKey, idx)
+              }
+            }
+          }
         }
 
         PanelActionButton {
+          id: revertBtn
           iconText: Model.ICON_REVERT || "\u{F054C}"
           foreground: strip.foreground
           hoverColor: strip.urgentColor
           fontFamily: strip.fontFamily
           fontSize: Style.font.iconSmall
           enabled: !leaseCard.pending
+          hasCursor: leaseCard.focusedAction === "revert"
           tooltipText: Model.sanitizePlainText(strip.revertTooltip, 160)
           onClicked: strip.revertRequested(leaseCard.leaseId)
+
+          HoverHandler {
+            onPointChanged: {
+              if (hovered && (!strip.moveGate || strip.moveGate.moved(revertBtn, point.position))) {
+                var idx = leaseCard.visibleActions.indexOf("revert")
+                if (idx >= 0) strip.actionHovered(leaseCard.cardKey, idx)
+              }
+            }
+          }
         }
       }
     }
@@ -217,12 +279,15 @@ Column {
 
   // Policy summary strip
   BorderSurface {
+    id: policyCard
     visible: strip.hasPolicy
+    readonly property bool policyHasCursor: strip.hasCursor && strip.cursorRowKey === "policyReload"
+    onPolicyHasCursorChanged: if (policyHasCursor) strip.activeItemChanged(policyCard)
     width: parent.width
     implicitHeight: Math.max(policyRow.implicitHeight, reloadBtn.implicitHeight) + Style.space(8)
     radius: Style.cornerRadius
     color: Util.alpha(strip.foreground, 0.04)
-    borderSpec: Border.controlSpec("normal", strip.foreground, strip.accent)
+    borderSpec: Border.controlSpec(policyHasCursor ? "hover-cursor" : "normal", strip.foreground, strip.accent)
 
     Row {
       id: policyRow
@@ -262,8 +327,17 @@ Column {
       fontFamily: strip.fontFamily
       fontSize: Style.font.iconSmall
       enabled: !(strip.pendingControls && strip.pendingControls["policy_reload"] === true)
+      hasCursor: policyCard.policyHasCursor
       tooltipText: Model.sanitizePlainText(strip.reloadPolicyTooltip, 160)
       onClicked: strip.reloadPolicyRequested()
+
+      HoverHandler {
+        onPointChanged: {
+          if (hovered && (!strip.moveGate || strip.moveGate.moved(reloadBtn, point.position))) {
+            strip.actionHovered("policyReload", 0)
+          }
+        }
+      }
     }
   }
 }

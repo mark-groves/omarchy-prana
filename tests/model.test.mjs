@@ -860,9 +860,40 @@ test("daemon response parsers handle status, bounded ring, leases, and policy re
     rules: []
   }))
   assert.ok(policyReload)
+  assert.equal(policyReload.ok, true)
   assert.equal(policyReload.loaded, true)
   assert.equal(policyReload.ruleCount, 5)
-  assert.equal(Model.parseDaemonPolicyReload(JSON.stringify({ ok: false })), null)
+
+  // ok: false policy_reload must preserve sanitized error details instead of returning null.
+  const failedReload = Model.parseDaemonPolicyReload(JSON.stringify({
+    ok: false,
+    loaded: false,
+    policy_path: "/etc/prana/policy.json",
+    rule_count: 2,
+    error: "<b>invalid rule syntax on line 4</b>"
+  }))
+  assert.ok(failedReload)
+  assert.equal(failedReload.ok, false)
+  assert.equal(failedReload.loaded, false)
+  assert.equal(failedReload.ruleCount, 2)
+  assert.equal(failedReload.loadError.includes("<"), false)
+  assert.match(failedReload.loadError, /invalid rule syntax/)
+  assert.equal(Model.parseDaemonPolicyReload("not json"), null)
+  assert.equal(Model.parseDaemonPolicyReload(JSON.stringify({})), null)
+
+  // extractDaemonRpcError preserves lease_revert rollback.error and top-level error.
+  assert.equal(
+    Model.extractDaemonRpcError({ ok: false, rollback: { succeeded: false, error: "<i>EACCES sysfs</i>" } }, ""),
+    "\u2039i\u203AEACCES sysfs\u2039/i\u203A"
+  )
+  assert.equal(
+    Model.extractDaemonRpcError({ ok: false, error: "lease not found" }, "fallback"),
+    "lease not found"
+  )
+  assert.equal(
+    Model.extractDaemonRpcError(null, "daemon rpc timeout"),
+    "daemon rpc timeout"
+  )
 })
 
 test("parseDaemonEvent classifies subscribe ack, error, sample, leases, wake burst, and ignores unknown events", () => {
@@ -960,6 +991,15 @@ test("leaseRemainingMs anchors monotonic clock with wall-clock elapsed delta and
   assert.equal(Model.leaseRemainingMs(lease, refMonoNs, refWallMs, refWallMs - 10_000), 60_000)
   // Missing monotonic anchor falls back cleanly to (expiresAtNs - createdAtNs).
   assert.equal(Model.leaseRemainingMs(lease, 0, refWallMs, refWallMs), 90_000)
+  // Condition-held lease without expiry returns null (not 0 / "1s").
+  assert.equal(
+    Model.leaseRemainingMs({ id: 9, knob: "conservation_mode", conditionHeld: true, expiresAtNs: null }, refMonoNs, refWallMs, refWallMs),
+    null
+  )
+  assert.equal(
+    Model.leaseRemainingMs({ id: 9, knob: "conservation_mode", conditionHeld: true, expiresAtNs: 0 }, refMonoNs, refWallMs, refWallMs),
+    null
+  )
   assert.equal(Model.leaseRemainingMs(null, refMonoNs, refWallMs, refWallMs), 0)
 })
 
@@ -1026,6 +1066,28 @@ test("barMetricData computes pill data for off, temp, watts, and lease modes", (
   assert.equal(leaseRes.kind, "lease")
   assert.equal(leaseRes.remainingMs, 300_000)
 
+  // One locally-expired (0ms) lease or condition-held lease must NOT hide remaining active leases.
+  const mixedLeases = [
+    { id: 10, knob: "preset", expiresAtNs: refMonoNs - 5_000 * 1_000_000 },
+    { id: 11, knob: "conservation_mode", conditionHeld: true, expiresAtNs: null },
+    { id: 12, knob: "kbd_backlight", expiresAtNs: refMonoNs + 420_000 * 1_000_000 }
+  ]
+  const mixedRes = Model.barMetricData("lease", doctor, mixedLeases, refMonoNs, refWallMs, refWallMs)
+  assert.equal(mixedRes.kind, "lease")
+  assert.equal(mixedRes.visible, true)
+  assert.equal(mixedRes.remainingMs, 420_000)
+
+  const allExpiredRes = Model.barMetricData(
+    "lease",
+    doctor,
+    [{ id: 10, knob: "preset", expiresAtNs: refMonoNs - 1_000 * 1_000_000 }],
+    refMonoNs,
+    refWallMs,
+    refWallMs
+  )
+  assert.equal(allExpiredRes.visible, false)
+  assert.equal(allExpiredRes.remainingMs, null)
+
   const noLeaseRes = Model.barMetricData("lease", doctor, [], refMonoNs, refWallMs, refWallMs)
   assert.equal(noLeaseRes.kind, "lease")
   assert.equal(noLeaseRes.remainingMs, null)
@@ -1044,22 +1106,22 @@ test("parseProfileList marks built-ins with display/audio as permanent-only, all
       {
         source: "builtin",
         overrides_builtin: false,
-        spec: { name: "quiet-battery", description: "<b>Long battery</b>", preset: "quiet", display_hz: 60, vrr: 0, conservation: true }
+        spec: { name: "travel", description: "<b>Battery endurance on the go</b>", preset: "quiet", display_hz: 60, vrr: 0, brightness_pct: 40, kbd_level: 0 }
       },
       {
         source: "builtin",
         overrides_builtin: false,
-        spec: { name: "balanced-daily", description: "Balanced desk", preset: "balanced", vrr: 1, audio_mode: "music" }
+        spec: { name: "docked", description: "Desk AC workflow", preset: "balanced", display_hz: 120, vrr: 1, conservation: true }
       },
       {
         source: "builtin",
         overrides_builtin: false,
-        spec: { name: "plugged-performance", description: "Gaming", preset: "performance", display_hz: 165, vrr: 1, audio_mode: "dynamic" }
+        spec: { name: "studio", description: "Creative and music listening", preset: "balanced", display_hz: 120, vrr: 0, audio_mode: "music" }
       },
       {
         source: "builtin",
         overrides_builtin: false,
-        spec: { name: "cinema-night", description: "Cinema", preset: "quiet", display_hz: 60, audio_mode: "dynamic" }
+        spec: { name: "gaming", description: "Maximum responsiveness", preset: "performance", display_hz: 165, vrr: 2, audio_mode: "dynamic" }
       },
       {
         source: "config",
@@ -1074,14 +1136,14 @@ test("parseProfileList marks built-ins with display/audio as permanent-only, all
   assert.equal(parsed.configLoaded, true)
   assert.equal(parsed.scenes.length, 5)
 
-  for (const builtinName of ["quiet-battery", "balanced-daily", "plugged-performance", "cinema-night"]) {
+  for (const builtinName of ["travel", "docked", "studio", "gaming"]) {
     const item = parsed.scenes.find((p) => p.name === builtinName)
     assert.ok(item, `expected built-in scene '${builtinName}'`)
     assert.equal(item.supportsTtl, false, `scene '${builtinName}' must have supportsTtl: false`)
   }
 
-  const quiet = parsed.scenes.find((p) => p.name === "quiet-battery")
-  assert.equal(quiet.description.includes("<"), false)
+  const travel = parsed.scenes.find((p) => p.name === "travel")
+  assert.equal(travel.description.includes("<"), false)
 
   const custom = parsed.scenes.find((p) => p.name === "silent-compile")
   assert.ok(custom)
@@ -1096,21 +1158,21 @@ test("parseProfileList marks built-ins with display/audio as permanent-only, all
 test("parseProfileApplyResult handles success ApplyReport, failed rollback ApplyReport, and ErrorEnvelope", () => {
   const okReport = Model.parseProfileApplyResult(JSON.stringify({
     succeeded: true,
-    name: "quiet-battery",
+    name: "travel",
     lease_mode: true,
     lease_ids: [1, 2],
     rolled_back: false
   }), 0)
   assert.ok(okReport)
   assert.equal(okReport.ok, true)
-  assert.equal(okReport.name, "quiet-battery")
+  assert.equal(okReport.name, "travel")
   assert.equal(okReport.leaseMode, true)
   assert.deepEqual(Array.from(okReport.leaseIds), [1, 2])
   assert.equal(okReport.rolledBack, false)
 
   const rollbackReport = Model.parseProfileApplyResult(JSON.stringify({
     succeeded: false,
-    name: "plugged-performance",
+    name: "gaming",
     rolled_back: true,
     rollback_succeeded: true,
     error: "<script>display mode rejected</script>",
@@ -1158,10 +1220,20 @@ test("CLI command builders enforce strict allowlists, bounds, and reject injecti
   assert.equal(Model.buildKbdCommand("prana", 3, 2), null)
   assert.equal(Model.buildKbdCommand("prana", -1, 2), null)
 
-  // Charge threshold command builder ("start" 0..99, "end" 1..100)
+  // Charge threshold command builder & canonical knob mapping ("start"/"charge-start-threshold" 0..99, "end"/"charge-end-threshold" 1..100)
+  assert.equal(Model.canonicalChargeThresholdKnob("start"), "charge_control_start_threshold")
+  assert.equal(Model.canonicalChargeThresholdKnob("charge-start-threshold"), "charge_control_start_threshold")
+  assert.equal(Model.canonicalChargeThresholdKnob("end"), "charge_control_end_threshold")
+  assert.equal(Model.canonicalChargeThresholdKnob("charge-end-threshold"), "charge_control_end_threshold")
+  assert.equal(Model.canonicalChargeThresholdKnob("invalid"), null)
+
   assert.deepEqual(
     Array.from(Model.buildChargeThresholdCommand("prana", "start", 0)),
     ["prana", "ctl", "charge-start-threshold", "0", "--json"]
+  )
+  assert.deepEqual(
+    Array.from(Model.buildChargeThresholdCommand("prana", "charge-start-threshold", 40)),
+    ["prana", "ctl", "charge-start-threshold", "40", "--json"]
   )
   assert.deepEqual(
     Array.from(Model.buildChargeThresholdCommand("prana", "start", 99)),
@@ -1174,6 +1246,10 @@ test("CLI command builders enforce strict allowlists, bounds, and reject injecti
   assert.deepEqual(
     Array.from(Model.buildChargeThresholdCommand("prana", "end", 1)),
     ["prana", "ctl", "charge-end-threshold", "1", "--json"]
+  )
+  assert.deepEqual(
+    Array.from(Model.buildChargeThresholdCommand("prana", "charge-end-threshold", 80)),
+    ["prana", "ctl", "charge-end-threshold", "80", "--json"]
   )
   assert.deepEqual(
     Array.from(Model.buildChargeThresholdCommand("prana", "end", 100)),
@@ -1189,8 +1265,8 @@ test("CLI command builders enforce strict allowlists, bounds, and reject injecti
     ["prana", "profile", "list", "--json"]
   )
   assert.deepEqual(
-    Array.from(Model.buildProfileApplyCommand("prana", "quiet-battery")),
-    ["prana", "profile", "apply", "quiet-battery", "--json"]
+    Array.from(Model.buildProfileApplyCommand("prana", "travel")),
+    ["prana", "profile", "apply", "travel", "--json"]
   )
   assert.deepEqual(
     Array.from(Model.buildProfileApplyCommand("prana", "silent-compile", 1000)),
@@ -1365,4 +1441,101 @@ test("buildIpcStateJson emits both legacy v2 fields and new v0.3.0 fields", () =
   assert.equal(parsed.usb_pd_underpowered, false)
   assert.equal(parsed.dgpu_present, true)
   assert.equal(parsed.battery_count, 1)
+})
+
+// ---------------------------------------------------------------------------
+// 11. PR #6 Review Regressions (un-latching, TTL buckets, profile cycling, templates)
+// ---------------------------------------------------------------------------
+
+test("mergeSampleIntoState clears latched null/false fields when watch sample emits them explicitly", () => {
+  const initial = Model.previewSnapshot("daemon-rich")
+  initial.doctor.usbPdUnderpowered = true
+  initial.doctor.usbPdPowerUw = 27_000_000
+  initial.doctor.usbPdNegotiatedMaxUw = 27_000_000
+  initial.doctor.fan1Rpm = 3100
+  initial.doctor.fan2Rpm = 3000
+  initial.ctl.activePreset = "performance"
+  initial.gpu.observabilityGap = "400 root PIDs unreadable"
+
+  const clearedSample = Model.parseWatchSample({
+    sample_index: 50,
+    monotonic_ns: 2_000_000_000_000,
+    ac_online: true,
+    battery_status: "Not charging",
+    battery_pct: 80,
+    battery_power_uw: 0,
+    pkg_temp_mc: 46000,
+    platform_profile: "balanced",
+    cpu_epp: "balance_performance",
+    active_preset: null,
+    fan1_rpm: null,
+    fan2_rpm: null,
+    dgpu_status: "suspended",
+    dgpu_clients: [],
+    dgpu_unreadable_pids: 0,
+    dgpu_observability_gap: null,
+    usb_pd_power_uw: null,
+    usb_pd_negotiated_max_uw: null,
+    usb_pd_underpowered: false,
+    alerts: []
+  })
+  assert.ok(clearedSample)
+  assert.equal(clearedSample.usbPdUnderpowered, false)
+
+  const merged = Model.mergeSampleIntoState(initial, clearedSample)
+  assert.equal(merged.doctor.usbPdUnderpowered, false)
+  assert.equal(merged.doctor.usbPdPowerUw, null)
+  assert.equal(merged.doctor.usbPdNegotiatedMaxUw, null)
+  assert.equal(merged.doctor.fan1Rpm, null)
+  assert.equal(merged.doctor.fan2Rpm, null)
+  assert.equal(merged.ctl.activePreset, "")
+  assert.equal(merged.gpu.observabilityGap, "")
+  assert.equal(merged.gpu.unreadablePids, 0)
+  // Static metadata from status.Report must remain preserved.
+  assert.equal(merged.doctor.effectivePl1Uw, initial.doctor.effectivePl1Uw)
+  assert.equal(merged.ctl.writable.conservation_mode, true)
+})
+
+test("buildTtlBuckets, nextProfileChoice, formatTemplate, and parseAudioStatus backend_label work cleanly", () => {
+  // buildTtlBuckets always starts with 0 (Perm), has 4 sorted unique items, and includes clamped default.
+  assert.deepEqual(Array.from(Model.buildTtlBuckets(30)), [0, 15, 30, 60])
+  assert.deepEqual(Array.from(Model.buildTtlBuckets(45)), [0, 15, 45, 60])
+  assert.deepEqual(Array.from(Model.buildTtlBuckets(10)), [0, 10, 30, 60])
+  assert.deepEqual(Array.from(Model.buildTtlBuckets(120)), [0, 15, 60, 120])
+  assert.deepEqual(Array.from(Model.buildTtlBuckets(999)), [0, 15, 60, 240])
+
+  // nextProfileChoice cycles cleanly on profile-only hosts.
+  const choices = ["low-power", "balanced", "performance"]
+  assert.equal(Model.nextProfileChoice("low-power", choices), "balanced")
+  assert.equal(Model.nextProfileChoice("balanced", choices), "performance")
+  assert.equal(Model.nextProfileChoice("performance", choices), "low-power")
+  assert.equal(Model.nextProfileChoice("unknown", choices), "low-power")
+  assert.equal(Model.nextProfileChoice("balanced", []), "")
+
+  // formatTemplate substitutes in a single pass so %2 inside untrusted %1 is never expanded.
+  assert.equal(
+    Model.formatTemplate("%1 (PID %2)", ["evil-%2-proc", "4242"]),
+    "evil-%2-proc (PID 4242)"
+  )
+
+  // parseAudioStatus prefers backend_label and falls back to audio_backend.
+  const withLabel = Model.parseAudioStatus(JSON.stringify({
+    active_mode: "music",
+    available_modes: ["music", "dynamic"],
+    backend_label: "<b>Dolby TAS2781</b>",
+    audio_backend: "lenovo_yoga_dolby",
+    ready: true
+  }))
+  assert.ok(withLabel)
+  assert.equal(withLabel.backend.includes("<"), false)
+  assert.match(withLabel.backend, /Dolby TAS2781/)
+
+  const fallbackBackend = Model.parseAudioStatus(JSON.stringify({
+    active_mode: "music",
+    available_modes: ["music"],
+    audio_backend: "generic_pipewire",
+    ready: true
+  }))
+  assert.ok(fallbackBackend)
+  assert.equal(fallbackBackend.backend, "generic_pipewire")
 })

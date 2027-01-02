@@ -17,6 +17,7 @@ Item {
   property var markers: []
   property string tooltipText: ""
   property string fontFamily: Style.font.family
+  property bool animate: true
 
   readonly property real clampedFraction: {
     var n = Number(fraction)
@@ -49,6 +50,7 @@ Item {
       : 0
 
     Behavior on width {
+      enabled: meter.animate
       NumberAnimation {
         duration: Style.duration(180)
         easing.type: Easing.OutCubic
@@ -56,6 +58,7 @@ Item {
     }
 
     Behavior on color {
+      enabled: meter.animate
       ColorAnimation {
         duration: Style.duration(180)
       }

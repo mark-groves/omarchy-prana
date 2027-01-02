@@ -115,8 +115,11 @@ Item {
   readonly property var _backoffStepsMs: [2000, 4000, 8000, 16000, 30000, 60000]
   property int _backoffIndex: 0
   property int _candidateIndex: 0
+  property bool _destroying: false
+  property bool _subConnecting: false
   property bool _subIntentionalClose: false
   property bool _subSubscribed: false
+  property int _rpcSerial: 0
   property var _rpcQueue: []
   property var _rpcCurrent: null
 
@@ -315,8 +318,9 @@ Item {
     }
   }
 
-  function _tryFinalizeProc(state, fallbackTimer, watchdogTimer, onDone) {
-    if (!state || state.finalized) return true
+  function _tryFinalizeProc(state, expectedRunId, fallbackTimer, watchdogTimer, onDone) {
+    if (!state || state.finalized || !state.active) return true
+    if (expectedRunId !== undefined && state.runId !== expectedRunId) return true
     if (state.exited && state.stdoutDone && state.stderrDone) {
       state.finalized = true
       state.active = false
@@ -328,8 +332,9 @@ Item {
     return false
   }
 
-  function _fallbackFinalizeProc(state, outCollector, errCollector, watchdogTimer, onDone) {
-    if (!state || state.finalized) return
+  function _fallbackFinalizeProc(state, expectedRunId, outCollector, errCollector, watchdogTimer, onDone) {
+    if (!state || state.finalized || !state.active) return
+    if (expectedRunId !== undefined && state.runId !== expectedRunId) return
     if (!state.stdoutDone && outCollector) state.stdoutText = String(outCollector.text || "")
     if (!state.stderrDone && errCollector) state.stderrText = String(errCollector.text || "")
     if (!state.exited) {
@@ -342,8 +347,9 @@ Item {
     onDone(state)
   }
 
-  function _timeoutProc(state, proc, fallbackTimer, onDone) {
-    if (!state || state.finalized) return
+  function _timeoutProc(state, expectedRunId, proc, fallbackTimer, onDone) {
+    if (!state || state.finalized || !state.active) return
+    if (expectedRunId !== undefined && state.runId !== expectedRunId) return
     state.timedOut = true
     state.finalized = true
     state.active = false
@@ -374,8 +380,11 @@ Item {
       return
     }
     refreshPending = false
-    _statusState = _newProcState()
+    var st = _newProcState()
+    _statusState = st
+    statusProc.activeRunId = st.runId
     statusFallbackTimer.stop()
+    statusWatchdogTimer.activeRunId = st.runId
     statusWatchdogTimer.restart()
     statusProc.command = [root.pranaBinary, "status", "--json"]
     statusProc.running = true
@@ -408,9 +417,11 @@ Item {
           : prevClients
         gpuData = {
           present: parsed.gpu.present,
+          dgpuPresent: parsed.gpu.dgpuPresent,
           dgpuStatus: parsed.gpu.dgpuStatus,
           powerControl: parsed.gpu.powerControl,
           unreadablePids: parsed.gpu.unreadablePids,
+          observabilityGap: parsed.gpu.observabilityGap || "",
           clients: existingClients,
           totalClients: parsed.gpu.totalClients,
           overflowCount: existingClients.length > 0
@@ -450,20 +461,32 @@ Item {
 
   function refreshLegacy() {
     if (!doctorProc.running) {
-      _doctorState = _newProcState()
+      var docState = _newProcState()
+      _doctorState = docState
+      doctorProc.activeRunId = docState.runId
       doctorFallbackTimer.stop()
+      doctorWatchdogTimer.activeRunId = docState.runId
+      doctorWatchdogTimer.restart()
       doctorProc.command = [root.pranaBinary, "doctor", "--json"]
       doctorProc.running = true
     }
     if (!ctlProc.running) {
-      _ctlState = _newProcState()
+      var ctlState = _newProcState()
+      _ctlState = ctlState
+      ctlProc.activeRunId = ctlState.runId
       ctlFallbackTimer.stop()
+      ctlWatchdogTimer.activeRunId = ctlState.runId
+      ctlWatchdogTimer.restart()
       ctlProc.command = [root.pranaBinary, "ctl", "status", "--json"]
       ctlProc.running = true
     }
     if (!audioProc.running) {
-      _audioState = _newProcState()
+      var audioState = _newProcState()
+      _audioState = audioState
+      audioProc.activeRunId = audioState.runId
       audioFallbackTimer.stop()
+      audioWatchdogTimer.activeRunId = audioState.runId
+      audioWatchdogTimer.restart()
       audioProc.command = [root.pranaBinary, "audio", "status", "--json"]
       audioProc.running = true
     }
@@ -474,8 +497,12 @@ Item {
 
   function refreshGpuClientsOnly() {
     if (gpuProc.running) return
-    _gpuState = _newProcState()
+    var gpuState = _newProcState()
+    _gpuState = gpuState
+    gpuProc.activeRunId = gpuState.runId
     gpuFallbackTimer.stop()
+    gpuWatchdogTimer.activeRunId = gpuState.runId
+    gpuWatchdogTimer.restart()
     gpuProc.command = [root.pranaBinary, "gpu", "clients", "--json"]
     gpuProc.running = true
   }
@@ -485,8 +512,11 @@ Item {
     if (profileListProc.running) return
     var argv = Model.buildProfileListCommand(root.pranaBinary)
     if (!argv) return
-    _profileListState = _newProcState()
+    var st = _newProcState()
+    _profileListState = st
+    profileListProc.activeRunId = st.runId
     profileListFallbackTimer.stop()
+    profileListWatchdogTimer.activeRunId = st.runId
     profileListWatchdogTimer.restart()
     profileListProc.command = argv
     profileListProc.running = true
@@ -526,8 +556,8 @@ Item {
   }
 
   function _connectSubscriber() {
-    if (!daemonEnabled || sessionLocked) return
-    if (subSocket.connected) return
+    if (_destroying || !daemonEnabled || sessionLocked) return
+    if (subSocket.connected || _subConnecting) return
     var candidates = _daemonCandidates()
     if (candidates.length === 0) return
     if (_candidateIndex >= candidates.length) _candidateIndex = 0
@@ -535,6 +565,7 @@ Item {
     reconnectTimer.stop()
     _subIntentionalClose = false
     _subSubscribed = false
+    _subConnecting = true
     daemonSocketPath = targetPath
     subSocket.path = targetPath
     subSocket.connected = true
@@ -542,19 +573,19 @@ Item {
 
   function _disconnectDaemon(keepCached) {
     reconnectTimer.stop()
+    _subConnecting = false
     _subIntentionalClose = true
     _subSubscribed = false
-    if (subSocket.connected) subSocket.connected = false
+    subSocket.connected = false
     daemonConnected = false
 
     // Fail any in-flight or queued RPCs cleanly.
     var queued = _rpcQueue.slice()
     _rpcQueue = []
     if (_rpcCurrent && !_rpcCurrent.finished) {
-      _finishCurrentRpc("", "daemon disconnected")
+      _finishCurrentRpc("", "daemon disconnected", _rpcCurrent.rpcId)
     } else {
       rpcTimeoutTimer.stop()
-      if (rpcSocket.connected) rpcSocket.connected = false
     }
     for (var i = 0; i < queued.length; i++) {
       if (queued[i] && typeof queued[i].callback === "function") {
@@ -571,7 +602,7 @@ Item {
   }
 
   function _scheduleDaemonReconnect(rotateCandidate) {
-    if (!daemonEnabled || sessionLocked || reconnectTimer.running) return
+    if (_destroying || !daemonEnabled || sessionLocked || reconnectTimer.running) return
     var candidates = _daemonCandidates()
     if (candidates.length === 0) return
     if (rotateCandidate && candidates.length > 1 && (_candidateIndex + 1) < candidates.length) {
@@ -589,6 +620,7 @@ Item {
   }
 
   function _handleDaemonEventLine(line) {
+    if (_destroying || !daemonEnabled || sessionLocked) return
     var ev = Model.parseDaemonEvent(line)
     if (!ev || ev.kind === "ignored") return
 
@@ -606,8 +638,10 @@ Item {
 
     if (ev.kind === "error") {
       if (!_subSubscribed) {
+        _subConnecting = false
+        _subIntentionalClose = true
+        subSocket.connected = false
         _subIntentionalClose = false
-        if (subSocket.connected) subSocket.connected = false
         _scheduleDaemonReconnect(true)
       }
       return
@@ -699,6 +733,16 @@ Item {
 
   function _drainRpcQueue() {
     if (_rpcCurrent || _rpcQueue.length === 0) return
+    if (_destroying || !daemonEnabled || sessionLocked) {
+      var dropped = _rpcQueue.slice()
+      _rpcQueue = []
+      for (var i = 0; i < dropped.length; i++) {
+        if (dropped[i] && typeof dropped[i].callback === "function") {
+          try { dropped[i].callback("", "daemon disabled or locked") } catch (e) {}
+        }
+      }
+      return
+    }
     var next = _rpcQueue.shift()
     var sockPath = daemonSocketPath
     if (!sockPath) {
@@ -710,24 +754,41 @@ Item {
       if (_rpcQueue.length > 0) Qt.callLater(root._drainRpcQueue)
       return
     }
+    _rpcSerial += 1
+    var rpcId = _rpcSerial
+    var sock = rpcSocketComponent.createObject(root, {
+      rpcId: rpcId,
+      path: sockPath
+    })
+    if (!sock) {
+      if (typeof next.callback === "function") next.callback("", "failed to create rpc socket")
+      if (_rpcQueue.length > 0) Qt.callLater(root._drainRpcQueue)
+      return
+    }
     _rpcCurrent = {
+      rpcId: rpcId,
+      sock: sock,
       payload: next.payload,
       callback: next.callback,
       gotReply: false,
       finished: false
     }
+    rpcTimeoutTimer.activeRpcId = rpcId
     rpcTimeoutTimer.restart()
-    rpcSocket.path = sockPath
-    rpcSocket.connected = true
+    sock.connected = true
   }
 
-  function _finishCurrentRpc(line, err) {
+  function _finishCurrentRpc(line, err, expectedRpcId) {
     var cur = _rpcCurrent
     if (!cur || cur.finished) return
+    if (expectedRpcId !== undefined && cur.rpcId !== expectedRpcId) return
     cur.finished = true
     _rpcCurrent = null
     rpcTimeoutTimer.stop()
-    if (rpcSocket.connected) rpcSocket.connected = false
+    if (cur.sock) {
+      try { cur.sock.connected = false } catch (e) {}
+      try { cur.sock.destroy() } catch (e) {}
+    }
     if (typeof cur.callback === "function") {
       try {
         cur.callback(line || "", err || null)
@@ -834,14 +895,12 @@ Item {
     if (typeof spec.rpcPayload === "string" && spec.rpcPayload.length > 0) {
       _enqueueDaemonRpc(spec.rpcPayload, function(line, err) {
         var data = err ? null : Model.safeJsonParse(line, Model.MAX_DAEMON_JSON_BYTES)
-        var ok = !err && !!(data && data.ok === true)
+        var rollbackFailed = !!(data && data.rollback && typeof data.rollback === "object" && data.rollback.succeeded === false)
+        var ok = !err && !!(data && data.ok === true) && !rollbackFailed
         if (!ok) {
           root.controlErrorCode = 1
           root.controlErrorTag = err ? "DAEMON_RPC" : "LEASE_ERROR"
-          root.controlErrorMessage = Model.sanitizePlainText(
-            (data && data.error) || err || "daemon request failed",
-            140
-          )
+          root.controlErrorMessage = Model.extractDaemonRpcError(data, err)
           if (spec.optimisticKey && !root._hasQueuedOptimisticKey(spec.optimisticKey)) {
             root._clearOptimistic(spec.optimisticKey)
           }
@@ -864,8 +923,11 @@ Item {
       return
     }
 
-    _mutationState = _newProcState()
+    var mutState = _newProcState()
+    _mutationState = mutState
+    mutationProc.activeRunId = mutState.runId
     mutationFallbackTimer.stop()
+    mutationWatchdogTimer.activeRunId = mutState.runId
     mutationWatchdogTimer.restart()
     mutationProc.command = spec.argv
     mutationProc.running = true
@@ -965,8 +1027,11 @@ Item {
     if (_activeReadOnly || _readOnlyQueue.length === 0) return
     var req = _readOnlyQueue.shift()
     _activeReadOnly = req
-    _readOnlyState = _newProcState()
+    var roState = _newProcState()
+    _readOnlyState = roState
+    readOnlyJsonProc.activeRunId = roState.runId
     readOnlyFallbackTimer.stop()
+    readOnlyWatchdogTimer.activeRunId = roState.runId
     readOnlyWatchdogTimer.restart()
     readOnlyJsonProc.command = req.argv
     readOnlyJsonProc.running = true
@@ -1015,8 +1080,9 @@ Item {
   // ---------------------------------------------------------------------------
   // High-Level Hardware Control, Scene & Lease Actions
   // ---------------------------------------------------------------------------
-  function setPreset(preset, ttlMinutes) {
+  function setPreset(preset, ttlMinutes, onComplete) {
     if (!Model.ALLOWED_PRESETS[preset]) return false
+    var cb = typeof onComplete === "function" ? onComplete : null
     var ttl = Number(ttlMinutes) || 0
     if (ttl > 0 && daemonConnected) {
       var rpc = Model.buildDaemonLeaseCreateRpc("preset", preset, Math.round(ttl * 60000))
@@ -1025,7 +1091,8 @@ Item {
         key: "preset",
         rpcPayload: rpc,
         optimisticKey: "preset",
-        optimisticValue: preset
+        optimisticValue: preset,
+        onComplete: cb
       })
     }
     var argv = Model.buildPresetCommand(root.pranaBinary, preset)
@@ -1034,12 +1101,14 @@ Item {
       key: "preset",
       argv: argv,
       optimisticKey: "preset",
-      optimisticValue: preset
+      optimisticValue: preset,
+      onComplete: cb
     })
   }
 
-  function setProfile(profile, ttlMinutes) {
+  function setProfile(profile, ttlMinutes, onComplete) {
     if (!Model.ALLOWED_PROFILES[profile]) return false
+    var cb = typeof onComplete === "function" ? onComplete : null
     var ttl = Number(ttlMinutes) || 0
     if (ttl > 0 && daemonConnected) {
       var rpc = Model.buildDaemonLeaseCreateRpc("platform_profile", profile, Math.round(ttl * 60000))
@@ -1048,7 +1117,8 @@ Item {
         key: "profile",
         rpcPayload: rpc,
         optimisticKey: "profile",
-        optimisticValue: profile
+        optimisticValue: profile,
+        onComplete: cb
       })
     }
     var argv = Model.buildProfileCommand(root.pranaBinary, profile)
@@ -1057,7 +1127,8 @@ Item {
       key: "profile",
       argv: argv,
       optimisticKey: "profile",
-      optimisticValue: profile
+      optimisticValue: profile,
+      onComplete: cb
     })
   }
 
@@ -1115,11 +1186,10 @@ Item {
   }
 
   function setChargeThreshold(kind, percent, ttlMinutes) {
+    var canonicalKey = Model.canonicalChargeThresholdKnob(kind)
+    if (!canonicalKey) return false
     var argv = Model.buildChargeThresholdCommand(root.pranaBinary, kind, percent)
     if (!argv) return false
-    var canonicalKey = kind === "start"
-      ? "charge_control_start_threshold"
-      : "charge_control_end_threshold"
     var cleanPct = parseInt(String(percent), 10)
     var ttl = Number(ttlMinutes) || 0
     if (ttl > 0 && daemonConnected) {
@@ -1151,7 +1221,7 @@ Item {
     })
   }
 
-  function applyScene(sceneName, ttlMinutes) {
+  function applyScene(sceneName, ttlMinutes, onComplete) {
     if (!Model.isValidSceneName(sceneName)) return false
     var matchedScene = null
     for (var i = 0; i < scenes.length; i++) {
@@ -1170,21 +1240,38 @@ Item {
       key: "scene:" + sceneName,
       argv: argv,
       isProfileApply: true,
-      sceneName: sceneName
+      sceneName: sceneName,
+      onComplete: typeof onComplete === "function" ? onComplete : null
     })
   }
 
-  function cyclePreset(ttlMinutes) {
+  function cyclePreset(ttlMinutes, onComplete) {
     var current = optimisticValue("preset", ctlData && ctlData.activePreset ? ctlData.activePreset : "")
     var next = Model.nextPreset(current)
-    setPreset(next, ttlMinutes)
+    setPreset(next, ttlMinutes, onComplete)
     return next
+  }
+
+  function cyclePowerMode(ttlMinutes, onComplete) {
+    if (ctlData && ctlData.supportsPresets) {
+      var curPreset = optimisticValue("preset", ctlData.activePreset || "")
+      var nextPresetVal = Model.nextPreset(curPreset)
+      if (!setPreset(nextPresetVal, ttlMinutes, onComplete)) return null
+      return { kind: "preset", value: nextPresetVal }
+    }
+    if (ctlData && Array.isArray(ctlData.profileChoices) && ctlData.profileChoices.length > 0) {
+      var curProfile = optimisticValue("profile", ctlData.profile || "")
+      var nextProfileVal = Model.nextProfileChoice(curProfile, ctlData.profileChoices)
+      if (!nextProfileVal || !setProfile(nextProfileVal, ttlMinutes, onComplete)) return null
+      return { kind: "profile", value: nextProfileVal }
+    }
+    return null
   }
 
   function extendLease(id, extraMinutes) {
     var mins = typeof extraMinutes === "number" && isFinite(extraMinutes) && extraMinutes > 0
       ? extraMinutes
-      : 15
+      : root.defaultLeaseMinutes
     var rpc = Model.buildDaemonLeaseExtendRpc(id, Math.round(mins * 60000))
     if (!rpc) return false
     return runMutation({
@@ -1218,10 +1305,12 @@ Item {
     _enqueueDaemonRpc(rpc, function(line, err) {
       root._setControlPending("policy_reload", false)
       var parsed = err ? null : Model.parseDaemonPolicyReload(line)
-      if (err || !parsed) {
+      if (err || !parsed || !parsed.ok) {
         root.controlErrorCode = 1
         root.controlErrorTag = "POLICY_RELOAD"
-        root.controlErrorMessage = Model.sanitizePlainText(err || "policy reload failed", 140)
+        root.controlErrorMessage = (parsed && parsed.loadError)
+          ? parsed.loadError
+          : Model.sanitizePlainText(err || "policy reload failed", 140)
       } else if (parsed.loadError) {
         root.controlErrorCode = 1
         root.controlErrorTag = "POLICY_LOAD"
@@ -1267,11 +1356,19 @@ Item {
   }
 
   Component.onCompleted: {
-    refreshAll(false)
-    if (daemonEnabled && !sessionLocked) _connectSubscriber()
+    Qt.callLater(function() {
+      if (root._destroying) return
+      if (!statusProc.running && !doctorProc.running && !root.hasData) {
+        root.refreshAll(false)
+      }
+      if (root.daemonEnabled && !root.sessionLocked) {
+        root._connectSubscriber()
+      }
+    })
   }
 
   Component.onDestruction: {
+    _destroying = true
     _disconnectDaemon(true)
   }
 
@@ -1329,7 +1426,13 @@ Item {
       }
     }
     onConnectedChanged: {
+      root._subConnecting = false
       if (connected) {
+        if (root._destroying || !root.daemonEnabled || root.sessionLocked) {
+          root._subIntentionalClose = true
+          connected = false
+          return
+        }
         var payload = Model.buildDaemonSubscribeRpc([])
         if (payload) {
           write(payload)
@@ -1345,44 +1448,59 @@ Item {
       }
     }
     onError: function(err) {
+      root._subConnecting = false
       var wasSubscribed = root._subSubscribed
       root._subSubscribed = false
       root.daemonConnected = false
-      if (connected) {
-        root._subIntentionalClose = true
-        connected = false
-      }
+      root._subIntentionalClose = true
+      connected = false
       root._subIntentionalClose = false
-      if (!root.sessionLocked && root.daemonEnabled) {
+      if (!root._destroying && !root.sessionLocked && root.daemonEnabled) {
         root._scheduleDaemonReconnect(!wasSubscribed)
       }
     }
   }
 
-  Socket {
-    id: rpcSocket
-    parser: SplitParser {
-      onRead: function(line) {
-        if (!root._rpcCurrent || root._rpcCurrent.finished || root._rpcCurrent.gotReply) return
-        root._rpcCurrent.gotReply = true
-        root._finishCurrentRpc(String(line || ""), null)
+  // Fresh per-RPC Socket + SplitParser eliminates partial-frame byte carryover
+  // if a previous RPC timed out mid-line.
+  Component {
+    id: rpcSocketComponent
+
+    Socket {
+      id: rpcSock
+      property int rpcId: 0
+
+      parser: SplitParser {
+        onRead: function(line) {
+          if (!root._rpcCurrent || root._rpcCurrent.finished || root._rpcCurrent.rpcId !== rpcSock.rpcId) return
+          if (root._rpcCurrent.gotReply) return
+          root._rpcCurrent.gotReply = true
+          root._finishCurrentRpc(String(line || ""), null, rpcSock.rpcId)
+        }
       }
-    }
-    onConnectedChanged: {
-      if (connected) {
-        if (root._rpcCurrent && !root._rpcCurrent.finished) {
+      onConnectedChanged: {
+        if (!root._rpcCurrent || root._rpcCurrent.finished || root._rpcCurrent.rpcId !== rpcSock.rpcId) {
+          if (connected) connected = false
+          return
+        }
+        if (connected) {
+          if (root._destroying || !root.daemonEnabled || root.sessionLocked) {
+            root._finishCurrentRpc("", "daemon disabled or locked", rpcSock.rpcId)
+            connected = false
+            return
+          }
           write(root._rpcCurrent.payload)
           flush()
-        } else {
-          connected = false
+        } else if (!root._rpcCurrent.gotReply) {
+          var closeErr = (root._destroying || !root.daemonEnabled || root.sessionLocked)
+            ? "daemon disabled or locked"
+            : "daemon connection closed"
+          root._finishCurrentRpc("", closeErr, rpcSock.rpcId)
         }
-      } else if (root._rpcCurrent && !root._rpcCurrent.finished && !root._rpcCurrent.gotReply) {
-        root._finishCurrentRpc("", "daemon connection closed")
       }
-    }
-    onError: function(err) {
-      if (root._rpcCurrent && !root._rpcCurrent.finished) {
-        root._finishCurrentRpc("", "daemon socket error")
+      onError: function(err) {
+        if (!root._rpcCurrent || root._rpcCurrent.finished || root._rpcCurrent.rpcId !== rpcSock.rpcId) return
+        root._finishCurrentRpc("", "daemon socket error", rpcSock.rpcId)
       }
     }
   }
@@ -1391,9 +1509,10 @@ Item {
     id: rpcTimeoutTimer
     interval: 2500
     repeat: false
+    property int activeRpcId: 0
     onTriggered: {
-      if (root._rpcCurrent && !root._rpcCurrent.finished) {
-        root._finishCurrentRpc("", "daemon rpc timeout")
+      if (root._rpcCurrent && !root._rpcCurrent.finished && root._rpcCurrent.rpcId === activeRpcId) {
+        root._finishCurrentRpc("", "daemon rpc timeout", activeRpcId)
       }
     }
   }
@@ -1405,15 +1524,16 @@ Item {
   // Primary v2 atomic status probe (`prana status --json`).
   Process {
     id: statusProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: statusStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._statusState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== statusProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, statusFallbackTimer, statusWatchdogTimer, root._finishStatusProc)
+        root._tryFinalizeProc(st, statusProc.activeRunId, statusFallbackTimer, statusWatchdogTimer, root._finishStatusProc)
       }
     }
     stderr: StdioCollector {
@@ -1421,23 +1541,26 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._statusState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== statusProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, statusFallbackTimer, statusWatchdogTimer, root._finishStatusProc)
+        root._tryFinalizeProc(st, statusProc.activeRunId, statusFallbackTimer, statusWatchdogTimer, root._finishStatusProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._statusState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== statusProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      if (!root._tryFinalizeProc(st, statusFallbackTimer, statusWatchdogTimer, root._finishStatusProc)) {
+      if (!root._tryFinalizeProc(st, statusProc.activeRunId, statusFallbackTimer, statusWatchdogTimer, root._finishStatusProc)) {
+        statusFallbackTimer.activeRunId = st.runId
         statusFallbackTimer.restart()
       }
     }
     onRunningChanged: {
-      if (!running && root._statusState && root._statusState.active && !root._statusState.finalized && !root._statusState.exited) {
+      var st = root._statusState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === statusProc.activeRunId) {
+        statusFallbackTimer.activeRunId = st.runId
         statusFallbackTimer.restart()
       }
     }
@@ -1447,43 +1570,53 @@ Item {
     id: statusFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._statusState, statusStdout, statusStderr, statusWatchdogTimer, root._finishStatusProc)
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._statusState, activeRunId, statusStdout, statusStderr, statusWatchdogTimer, root._finishStatusProc)
   }
 
   Timer {
     id: statusWatchdogTimer
     interval: 12000
     repeat: false
-    onTriggered: root._timeoutProc(root._statusState, statusProc, statusFallbackTimer, root._finishStatusProc)
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._statusState, activeRunId, statusProc, statusFallbackTimer, root._finishStatusProc)
   }
 
   // Legacy 4-probe fallback (used automatically when older `prana` exits 2).
+  function _finishDoctorProc(s) {
+    root.initialLoading = false
+    if (s.timedOut) {
+      root.errorKey = "error.timeout"
+      root.errorDetail = ""
+      return
+    }
+    var parsed = Model.parseDoctor(s.stdoutText)
+    if (parsed) {
+      root.doctorData = parsed
+      root.errorKey = ""
+      root.errorDetail = ""
+      root._clearAllOptimisticIfIdle()
+    } else if (s.stdoutText && s.stdoutText.trim().length > 0) {
+      root.errorKey = "error.invalidJson"
+      root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
+    } else if (s.exitCode !== 0) {
+      root.errorKey = "error.binaryMissing"
+      root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
+    }
+  }
+
   Process {
     id: doctorProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: doctorStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._doctorState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== doctorProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, doctorFallbackTimer, null, function(s) {
-          root.initialLoading = false
-          var parsed = Model.parseDoctor(s.stdoutText)
-          if (parsed) {
-            root.doctorData = parsed
-            root.errorKey = ""
-            root.errorDetail = ""
-            root._clearAllOptimisticIfIdle()
-          } else if (s.stdoutText && s.stdoutText.trim().length > 0) {
-            root.errorKey = "error.invalidJson"
-            root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-          } else if (s.exitCode !== 0) {
-            root.errorKey = "error.binaryMissing"
-            root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-          }
-        })
+        root._tryFinalizeProc(st, doctorProc.activeRunId, doctorFallbackTimer, doctorWatchdogTimer, root._finishDoctorProc)
       }
     }
     stderr: StdioCollector {
@@ -1491,52 +1624,26 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._doctorState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== doctorProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, doctorFallbackTimer, null, function(s) {
-          root.initialLoading = false
-          var parsed = Model.parseDoctor(s.stdoutText)
-          if (parsed) {
-            root.doctorData = parsed
-            root.errorKey = ""
-            root.errorDetail = ""
-            root._clearAllOptimisticIfIdle()
-          } else if (s.stdoutText && s.stdoutText.trim().length > 0) {
-            root.errorKey = "error.invalidJson"
-            root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-          } else if (s.exitCode !== 0) {
-            root.errorKey = "error.binaryMissing"
-            root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-          }
-        })
+        root._tryFinalizeProc(st, doctorProc.activeRunId, doctorFallbackTimer, doctorWatchdogTimer, root._finishDoctorProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._doctorState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== doctorProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      var done = root._tryFinalizeProc(st, doctorFallbackTimer, null, function(s) {
-        root.initialLoading = false
-        var parsed = Model.parseDoctor(s.stdoutText)
-        if (parsed) {
-          root.doctorData = parsed
-          root.errorKey = ""
-          root.errorDetail = ""
-          root._clearAllOptimisticIfIdle()
-        } else if (s.stdoutText && s.stdoutText.trim().length > 0) {
-          root.errorKey = "error.invalidJson"
-          root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-        } else if (s.exitCode !== 0) {
-          root.errorKey = "error.binaryMissing"
-          root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-        }
-      })
-      if (!done) doctorFallbackTimer.restart()
+      if (!root._tryFinalizeProc(st, doctorProc.activeRunId, doctorFallbackTimer, doctorWatchdogTimer, root._finishDoctorProc)) {
+        doctorFallbackTimer.activeRunId = st.runId
+        doctorFallbackTimer.restart()
+      }
     }
     onRunningChanged: {
-      if (!running && root._doctorState && root._doctorState.active && !root._doctorState.finalized && !root._doctorState.exited) {
+      var st = root._doctorState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === doctorProc.activeRunId) {
+        doctorFallbackTimer.activeRunId = st.runId
         doctorFallbackTimer.restart()
       }
     }
@@ -1546,38 +1653,36 @@ Item {
     id: doctorFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._doctorState, doctorStdout, doctorStderr, null, function(s) {
-      root.initialLoading = false
-      var parsed = Model.parseDoctor(s.stdoutText)
-      if (parsed) {
-        root.doctorData = parsed
-        root.errorKey = ""
-        root.errorDetail = ""
-        root._clearAllOptimisticIfIdle()
-      } else if (s.stdoutText && s.stdoutText.trim().length > 0) {
-        root.errorKey = "error.invalidJson"
-        root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-      } else if (s.exitCode !== 0) {
-        root.errorKey = "error.binaryMissing"
-        root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
-      }
-    })
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._doctorState, activeRunId, doctorStdout, doctorStderr, doctorWatchdogTimer, root._finishDoctorProc)
+  }
+
+  Timer {
+    id: doctorWatchdogTimer
+    interval: 12000
+    repeat: false
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._doctorState, activeRunId, doctorProc, doctorFallbackTimer, root._finishDoctorProc)
+  }
+
+  function _finishCtlProc(s) {
+    if (s.timedOut) return
+    var parsed = Model.parseCtlStatus(s.stdoutText)
+    if (parsed) root.ctlData = parsed
   }
 
   Process {
     id: ctlProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: ctlStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._ctlState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== ctlProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, ctlFallbackTimer, null, function(s) {
-          var parsed = Model.parseCtlStatus(s.stdoutText)
-          if (parsed) root.ctlData = parsed
-        })
+        root._tryFinalizeProc(st, ctlProc.activeRunId, ctlFallbackTimer, ctlWatchdogTimer, root._finishCtlProc)
       }
     }
     stderr: StdioCollector {
@@ -1585,25 +1690,28 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._ctlState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== ctlProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, ctlFallbackTimer, null, function(s) {
-          var parsed = Model.parseCtlStatus(s.stdoutText)
-          if (parsed) root.ctlData = parsed
-        })
+        root._tryFinalizeProc(st, ctlProc.activeRunId, ctlFallbackTimer, ctlWatchdogTimer, root._finishCtlProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._ctlState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== ctlProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      var done = root._tryFinalizeProc(st, ctlFallbackTimer, null, function(s) {
-        var parsed = Model.parseCtlStatus(s.stdoutText)
-        if (parsed) root.ctlData = parsed
-      })
-      if (!done) ctlFallbackTimer.restart()
+      if (!root._tryFinalizeProc(st, ctlProc.activeRunId, ctlFallbackTimer, ctlWatchdogTimer, root._finishCtlProc)) {
+        ctlFallbackTimer.activeRunId = st.runId
+        ctlFallbackTimer.restart()
+      }
+    }
+    onRunningChanged: {
+      var st = root._ctlState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === ctlProc.activeRunId) {
+        ctlFallbackTimer.activeRunId = st.runId
+        ctlFallbackTimer.restart()
+      }
     }
   }
 
@@ -1611,26 +1719,36 @@ Item {
     id: ctlFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._ctlState, ctlStdout, ctlStderr, null, function(s) {
-      var parsed = Model.parseCtlStatus(s.stdoutText)
-      if (parsed) root.ctlData = parsed
-    })
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._ctlState, activeRunId, ctlStdout, ctlStderr, ctlWatchdogTimer, root._finishCtlProc)
+  }
+
+  Timer {
+    id: ctlWatchdogTimer
+    interval: 12000
+    repeat: false
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._ctlState, activeRunId, ctlProc, ctlFallbackTimer, root._finishCtlProc)
+  }
+
+  function _finishAudioProc(s) {
+    if (s.timedOut) return
+    var parsed = Model.parseAudioStatus(s.stdoutText)
+    if (parsed) root.audioData = parsed
   }
 
   Process {
     id: audioProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: audioStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._audioState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== audioProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, audioFallbackTimer, null, function(s) {
-          var parsed = Model.parseAudioStatus(s.stdoutText)
-          if (parsed) root.audioData = parsed
-        })
+        root._tryFinalizeProc(st, audioProc.activeRunId, audioFallbackTimer, audioWatchdogTimer, root._finishAudioProc)
       }
     }
     stderr: StdioCollector {
@@ -1638,25 +1756,28 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._audioState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== audioProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, audioFallbackTimer, null, function(s) {
-          var parsed = Model.parseAudioStatus(s.stdoutText)
-          if (parsed) root.audioData = parsed
-        })
+        root._tryFinalizeProc(st, audioProc.activeRunId, audioFallbackTimer, audioWatchdogTimer, root._finishAudioProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._audioState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== audioProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      var done = root._tryFinalizeProc(st, audioFallbackTimer, null, function(s) {
-        var parsed = Model.parseAudioStatus(s.stdoutText)
-        if (parsed) root.audioData = parsed
-      })
-      if (!done) audioFallbackTimer.restart()
+      if (!root._tryFinalizeProc(st, audioProc.activeRunId, audioFallbackTimer, audioWatchdogTimer, root._finishAudioProc)) {
+        audioFallbackTimer.activeRunId = st.runId
+        audioFallbackTimer.restart()
+      }
+    }
+    onRunningChanged: {
+      var st = root._audioState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === audioProc.activeRunId) {
+        audioFallbackTimer.activeRunId = st.runId
+        audioFallbackTimer.restart()
+      }
     }
   }
 
@@ -1664,21 +1785,25 @@ Item {
     id: audioFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._audioState, audioStdout, audioStderr, null, function(s) {
-      var parsed = Model.parseAudioStatus(s.stdoutText)
-      if (parsed) root.audioData = parsed
-    })
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._audioState, activeRunId, audioStdout, audioStderr, audioWatchdogTimer, root._finishAudioProc)
+  }
+
+  Timer {
+    id: audioWatchdogTimer
+    interval: 12000
+    repeat: false
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._audioState, activeRunId, audioProc, audioFallbackTimer, root._finishAudioProc)
   }
 
   function _finishGpuProc(s) {
+    if (s.timedOut) return
     var parsed = Model.parseGpuClients(s.stdoutText)
     if (!parsed) return
     if (root.gpuData) {
       if (!parsed.powerControl && root.gpuData.powerControl) {
         parsed.powerControl = root.gpuData.powerControl
-      }
-      if (parsed.unreadablePids === 0 && root.gpuData.unreadablePids > 0) {
-        parsed.unreadablePids = root.gpuData.unreadablePids
       }
     }
     root.gpuData = parsed
@@ -1686,15 +1811,16 @@ Item {
 
   Process {
     id: gpuProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: gpuStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._gpuState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== gpuProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, gpuFallbackTimer, null, root._finishGpuProc)
+        root._tryFinalizeProc(st, gpuProc.activeRunId, gpuFallbackTimer, gpuWatchdogTimer, root._finishGpuProc)
       }
     }
     stderr: StdioCollector {
@@ -1702,18 +1828,26 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._gpuState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== gpuProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, gpuFallbackTimer, null, root._finishGpuProc)
+        root._tryFinalizeProc(st, gpuProc.activeRunId, gpuFallbackTimer, gpuWatchdogTimer, root._finishGpuProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._gpuState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== gpuProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      if (!root._tryFinalizeProc(st, gpuFallbackTimer, null, root._finishGpuProc)) {
+      if (!root._tryFinalizeProc(st, gpuProc.activeRunId, gpuFallbackTimer, gpuWatchdogTimer, root._finishGpuProc)) {
+        gpuFallbackTimer.activeRunId = st.runId
+        gpuFallbackTimer.restart()
+      }
+    }
+    onRunningChanged: {
+      var st = root._gpuState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === gpuProc.activeRunId) {
+        gpuFallbackTimer.activeRunId = st.runId
         gpuFallbackTimer.restart()
       }
     }
@@ -1723,21 +1857,31 @@ Item {
     id: gpuFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._gpuState, gpuStdout, gpuStderr, null, root._finishGpuProc)
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._gpuState, activeRunId, gpuStdout, gpuStderr, gpuWatchdogTimer, root._finishGpuProc)
+  }
+
+  Timer {
+    id: gpuWatchdogTimer
+    interval: 12000
+    repeat: false
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._gpuState, activeRunId, gpuProc, gpuFallbackTimer, root._finishGpuProc)
   }
 
   // Scene discovery (`prana profile list --json`).
   Process {
     id: profileListProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: profileListStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._profileListState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== profileListProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, profileListFallbackTimer, profileListWatchdogTimer, root._finishProfileListProc)
+        root._tryFinalizeProc(st, profileListProc.activeRunId, profileListFallbackTimer, profileListWatchdogTimer, root._finishProfileListProc)
       }
     }
     stderr: StdioCollector {
@@ -1745,23 +1889,26 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._profileListState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== profileListProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, profileListFallbackTimer, profileListWatchdogTimer, root._finishProfileListProc)
+        root._tryFinalizeProc(st, profileListProc.activeRunId, profileListFallbackTimer, profileListWatchdogTimer, root._finishProfileListProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._profileListState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== profileListProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      if (!root._tryFinalizeProc(st, profileListFallbackTimer, profileListWatchdogTimer, root._finishProfileListProc)) {
+      if (!root._tryFinalizeProc(st, profileListProc.activeRunId, profileListFallbackTimer, profileListWatchdogTimer, root._finishProfileListProc)) {
+        profileListFallbackTimer.activeRunId = st.runId
         profileListFallbackTimer.restart()
       }
     }
     onRunningChanged: {
-      if (!running && root._profileListState && root._profileListState.active && !root._profileListState.finalized && !root._profileListState.exited) {
+      var st = root._profileListState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === profileListProc.activeRunId) {
+        profileListFallbackTimer.activeRunId = st.runId
         profileListFallbackTimer.restart()
       }
     }
@@ -1771,28 +1918,31 @@ Item {
     id: profileListFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._profileListState, profileListStdout, profileListStderr, profileListWatchdogTimer, root._finishProfileListProc)
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._profileListState, activeRunId, profileListStdout, profileListStderr, profileListWatchdogTimer, root._finishProfileListProc)
   }
 
   Timer {
     id: profileListWatchdogTimer
     interval: 12000
     repeat: false
-    onTriggered: root._timeoutProc(root._profileListState, profileListProc, profileListFallbackTimer, root._finishProfileListProc)
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._profileListState, activeRunId, profileListProc, profileListFallbackTimer, root._finishProfileListProc)
   }
 
   // Serialized, coalesced CLI mutation runner (`ctl`, `audio set`, `profile apply`).
   Process {
     id: mutationProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: mutationStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._mutationState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== mutationProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, mutationFallbackTimer, mutationWatchdogTimer, root._finishMutationProc)
+        root._tryFinalizeProc(st, mutationProc.activeRunId, mutationFallbackTimer, mutationWatchdogTimer, root._finishMutationProc)
       }
     }
     stderr: StdioCollector {
@@ -1800,23 +1950,26 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._mutationState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== mutationProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, mutationFallbackTimer, mutationWatchdogTimer, root._finishMutationProc)
+        root._tryFinalizeProc(st, mutationProc.activeRunId, mutationFallbackTimer, mutationWatchdogTimer, root._finishMutationProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._mutationState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== mutationProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      if (!root._tryFinalizeProc(st, mutationFallbackTimer, mutationWatchdogTimer, root._finishMutationProc)) {
+      if (!root._tryFinalizeProc(st, mutationProc.activeRunId, mutationFallbackTimer, mutationWatchdogTimer, root._finishMutationProc)) {
+        mutationFallbackTimer.activeRunId = st.runId
         mutationFallbackTimer.restart()
       }
     }
     onRunningChanged: {
-      if (!running && root._mutationState && root._mutationState.active && !root._mutationState.finalized && !root._mutationState.exited) {
+      var st = root._mutationState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === mutationProc.activeRunId) {
+        mutationFallbackTimer.activeRunId = st.runId
         mutationFallbackTimer.restart()
       }
     }
@@ -1826,28 +1979,31 @@ Item {
     id: mutationFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._mutationState, mutationStdout, mutationStderr, mutationWatchdogTimer, root._finishMutationProc)
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._mutationState, activeRunId, mutationStdout, mutationStderr, mutationWatchdogTimer, root._finishMutationProc)
   }
 
   Timer {
     id: mutationWatchdogTimer
     interval: 12000
     repeat: false
-    onTriggered: root._timeoutProc(root._mutationState, mutationProc, mutationFallbackTimer, root._finishMutationProc)
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._mutationState, activeRunId, mutationProc, mutationFallbackTimer, root._finishMutationProc)
   }
 
   // Phase 3 Extension Hook: queued read-only JSON subprocess runner.
   Process {
     id: readOnlyJsonProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: readOnlyStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._readOnlyState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== readOnlyJsonProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, readOnlyFallbackTimer, readOnlyWatchdogTimer, root._finishReadOnlyProc)
+        root._tryFinalizeProc(st, readOnlyJsonProc.activeRunId, readOnlyFallbackTimer, readOnlyWatchdogTimer, root._finishReadOnlyProc)
       }
     }
     stderr: StdioCollector {
@@ -1855,23 +2011,26 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._readOnlyState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== readOnlyJsonProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, readOnlyFallbackTimer, readOnlyWatchdogTimer, root._finishReadOnlyProc)
+        root._tryFinalizeProc(st, readOnlyJsonProc.activeRunId, readOnlyFallbackTimer, readOnlyWatchdogTimer, root._finishReadOnlyProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._readOnlyState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== readOnlyJsonProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      if (!root._tryFinalizeProc(st, readOnlyFallbackTimer, readOnlyWatchdogTimer, root._finishReadOnlyProc)) {
+      if (!root._tryFinalizeProc(st, readOnlyJsonProc.activeRunId, readOnlyFallbackTimer, readOnlyWatchdogTimer, root._finishReadOnlyProc)) {
+        readOnlyFallbackTimer.activeRunId = st.runId
         readOnlyFallbackTimer.restart()
       }
     }
     onRunningChanged: {
-      if (!running && root._readOnlyState && root._readOnlyState.active && !root._readOnlyState.finalized && !root._readOnlyState.exited) {
+      var st = root._readOnlyState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === readOnlyJsonProc.activeRunId) {
+        readOnlyFallbackTimer.activeRunId = st.runId
         readOnlyFallbackTimer.restart()
       }
     }
@@ -1881,13 +2040,15 @@ Item {
     id: readOnlyFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._readOnlyState, readOnlyStdout, readOnlyStderr, readOnlyWatchdogTimer, root._finishReadOnlyProc)
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._readOnlyState, activeRunId, readOnlyStdout, readOnlyStderr, readOnlyWatchdogTimer, root._finishReadOnlyProc)
   }
 
   Timer {
     id: readOnlyWatchdogTimer
     interval: 12000
     repeat: false
-    onTriggered: root._timeoutProc(root._readOnlyState, readOnlyJsonProc, readOnlyFallbackTimer, root._finishReadOnlyProc)
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._readOnlyState, activeRunId, readOnlyJsonProc, readOnlyFallbackTimer, root._finishReadOnlyProc)
   }
 }
