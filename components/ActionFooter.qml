@@ -16,6 +16,7 @@ Column {
   property string lastBundlePath: ""
   property bool hasCursor: false
   property int cursorIndex: 0
+  property var moveGate: null
   property color foreground: Commons.Color.popups.text
   property color background: Commons.Color.popups.background
   property color accent: Commons.Color.accent
@@ -46,8 +47,16 @@ Column {
   signal passportRequested()
   signal quickToolRequested(string toolKey, string title)
   signal actionHovered(int index)
+  signal activeItemChanged(Item item)
 
   readonly property int actionCount: 7
+
+  onHasCursorChanged: {
+    if (hasCursor) activeItemChanged(cursorIndex < 3 ? primaryRow : toolRow)
+  }
+  onCursorIndexChanged: {
+    if (hasCursor) activeItemChanged(cursorIndex < 3 ? primaryRow : toolRow)
+  }
 
   function _isPending(key) {
     return !!(pendingControls && pendingControls[key] === true)
@@ -199,9 +208,6 @@ Column {
           }
 
           onClicked: root.activateAt(primaryWrap.modelData.actionIndex)
-          onHovered: function(isHovered) {
-            if (isHovered) root.actionHovered(primaryWrap.modelData.actionIndex)
-          }
         }
 
         // Passive hover overlay so disabled/v0.2-locked buttons still explain why.
@@ -212,7 +218,14 @@ Column {
           hoverEnabled: true
           acceptedButtons: Qt.NoButton
           cursorShape: Qt.ArrowCursor
-          onEntered: root.actionHovered(primaryWrap.modelData.actionIndex)
+        }
+
+        HoverHandler {
+          onPointChanged: {
+            if (hovered && (!root.moveGate || root.moveGate.moved(primaryWrap, point.position))) {
+              root.actionHovered(primaryWrap.modelData.actionIndex)
+            }
+          }
         }
 
         PanelToolTip {
@@ -278,9 +291,6 @@ Column {
           }
 
           onClicked: root.activateAt(toolWrap.modelData.actionIndex)
-          onHovered: function(isHovered) {
-            if (isHovered) root.actionHovered(toolWrap.modelData.actionIndex)
-          }
         }
 
         MouseArea {
@@ -290,7 +300,14 @@ Column {
           hoverEnabled: true
           acceptedButtons: Qt.NoButton
           cursorShape: Qt.ArrowCursor
-          onEntered: root.actionHovered(toolWrap.modelData.actionIndex)
+        }
+
+        HoverHandler {
+          onPointChanged: {
+            if (hovered && (!root.moveGate || root.moveGate.moved(toolWrap, point.position))) {
+              root.actionHovered(toolWrap.modelData.actionIndex)
+            }
+          }
         }
 
         PanelToolTip {

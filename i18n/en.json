@@ -131,7 +131,14 @@
   "audio.rescueGenericSubtitle": "Bluetooth headset stuck in HFP call profile",
   "audio.rescueButton": "Fix Muffled Headset → A2DP",
   "audio.dummyOutputWarning": "Dummy Output active — no hardware audio sink",
-  "audio.xrunsWarning": "PipeWire audio glitches (%1 xruns)",
+  "audio.xrunsWarning": {
+    "one": "PipeWire audio glitch (%1 xrun)",
+    "other": "PipeWire audio glitches (%1 xruns)"
+  },
+  "audio.errorsWarning": {
+    "one": "PipeWire audio error (%1 error)",
+    "other": "PipeWire audio errors (%1 errors)"
+  },
   "audio.clockInfo": "%1 kHz · %2",
   "audio.btHeader": "Bluetooth Codec",
   "audio.btStuckBadge": "HFP",
@@ -163,6 +170,7 @@
   "diag.expandTooltip": "Show diagnostic details",
   "diag.collapseTooltip": "Hide diagnostic details",
   "diag.humanGatedTooltip": "Manual root command required — not executed from panel",
+  "diag.safeFixShortcutHint": "F / Shift+Enter",
   "footer.cockpit": "Cockpit",
   "footer.cockpitTooltip": "Open live prana watch cockpit in terminal",
   "footer.bundle": "Bundle",

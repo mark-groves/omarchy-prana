@@ -20,6 +20,7 @@ Column {
   property var pendingControls: ({})
   property bool hasCursor: false
   property string cursorSubRow: ""
+  property var moveGate: null
   property color foreground: Commons.Color.popups.text
   property color background: Commons.Color.popups.background
   property color accent: Commons.Color.accent
@@ -33,7 +34,8 @@ Column {
   property string rescueGenericSubtitle: "Bluetooth headset stuck in HFP call profile"
   property string rescueButtonLabel: "Fix Muffled Headset \u2192 A2DP"
   property string dummyOutputWarning: "Dummy Output active \u2014 no hardware audio sink"
-  property string xrunsWarningTemplate: "PipeWire audio glitches (%1 xruns)"
+  property string xrunsWarningText: ""
+  property string errorsWarningText: ""
   property string clockInfoTemplate: "%1 kHz \u00B7 %2"
   property string btHeaderLabel: "Bluetooth Codec"
   property string btStuckBadge: "HFP"
@@ -47,6 +49,7 @@ Column {
   signal btCodecRequested(string codec, int deviceId)
   signal speakerModeRequested(string mode, bool requiresRestart)
   signal subRowHovered(string subRow)
+  signal activeItemChanged(Item item)
 
   function _isList(value) {
     return !!(value && typeof value.length === "number" && typeof value !== "string")
@@ -126,13 +129,9 @@ Column {
     if (!audioHealth) return ""
     if (audioHealth.dummyOutputActive === true) return root.dummyOutputWarning
     var xruns = Number(audioHealth.totalXruns || 0)
-    if (xruns > 0) {
-      return root.xrunsWarningTemplate.arg(Commons.I18n.formatNumber(Math.round(xruns)))
-    }
+    if (xruns > 0) return root.xrunsWarningText
     var errs = Number(audioHealth.totalErrors || 0)
-    if (errs > 0) {
-      return root.xrunsWarningTemplate.arg(Commons.I18n.formatNumber(Math.round(errs)))
-    }
+    if (errs > 0) return root.errorsWarningText
     return ""
   }
 
@@ -158,8 +157,12 @@ Column {
     if (!audioHealth) return ""
     var parts = []
     var xruns = Number(audioHealth.totalXruns || 0)
-    if (audioHealth.dummyOutputActive === true && xruns > 0) {
-      parts.push(root.xrunsWarningTemplate.arg(Commons.I18n.formatNumber(Math.round(xruns))))
+    var errs = Number(audioHealth.totalErrors || 0)
+    if (audioHealth.dummyOutputActive === true && xruns > 0 && root.xrunsWarningText !== "") {
+      parts.push(root.xrunsWarningText)
+    }
+    if (errs > 0 && (audioHealth.dummyOutputActive === true || xruns > 0) && root.errorsWarningText !== "") {
+      parts.push(root.errorsWarningText)
     }
     if (healthClockText !== "") parts.push(healthClockText)
     return parts.join(" \u00B7 ")
@@ -259,24 +262,28 @@ Column {
     return _chunkRows(opts, 4)
   }
 
+  readonly property bool hasSelectableBtCodecs: primaryBtDevice !== null && btCodecOptionRows.length > 0
   readonly property bool hasSpeakerModes: speakerOptionRows.length > 0
   readonly property bool restartFree: audioList
     ? (audioList.restartFree === true)
     : (audioData ? (audioData.restartFree === true) : true)
-  readonly property bool hasAnyContent: showRescueBanner || showHealthWarning || primaryBtDevice !== null || hasSpeakerModes
-  readonly property bool showSpeakerHeader: showRescueBanner || showHealthWarning || primaryBtDevice !== null || !restartFree
+  readonly property bool hasAnyContent: showRescueBanner || showHealthWarning || hasSelectableBtCodecs || hasSpeakerModes
+  readonly property bool showSpeakerHeader: showRescueBanner || showHealthWarning || hasSelectableBtCodecs || !restartFree
 
   width: parent ? parent.width : Style.space(320)
   spacing: Style.space(8)
 
   // 1. Bluetooth HFP stuck-headset rescue banner
   BorderSurface {
+    id: rescueCard
     visible: root.showRescueBanner
+    readonly property bool subRowHasCursor: root.hasCursor && root.cursorSubRow === "rescue"
+    onSubRowHasCursorChanged: if (subRowHasCursor) root.activeItemChanged(rescueCard)
     width: parent.width
     implicitHeight: rescueCol.implicitHeight + Style.space(16)
     radius: Style.cornerRadius
     color: Util.alpha(root.warningColor, 0.14)
-    borderSpec: (root.hasCursor && root.cursorSubRow === "rescue")
+    borderSpec: subRowHasCursor
       ? Border.controlSpec("hover-cursor", root.foreground, root.accent)
       : Border.flat(Util.alpha(root.warningColor, 0.55), 1)
 
@@ -335,7 +342,7 @@ Column {
         text: root.rescueButtonLabel
         iconText: Model.ICON_HEADPHONES || "\u{F02CB}"
         bordered: true
-        hasCursor: root.hasCursor && root.cursorSubRow === "rescue"
+        hasCursor: rescueCard.subRowHasCursor
         enabled: !root._isPending("bt_codec")
         opacity: rescueBtn.enabled ? 1.0 : 0.68
         foreground: root.foreground
@@ -355,12 +362,17 @@ Column {
           }
         }
 
-        onHovered: function(isHovered) {
-          if (isHovered) root.subRowHovered("rescue")
-        }
         onClicked: {
           if (!root._isPending("bt_codec")) {
             root.rescueRequested(root.primaryBtDeviceId)
+          }
+        }
+
+        HoverHandler {
+          onPointChanged: {
+            if (hovered && (!root.moveGate || root.moveGate.moved(rescueBtn, point.position))) {
+              root.subRowHovered("rescue")
+            }
           }
         }
       }
@@ -422,7 +434,10 @@ Column {
 
   // 3. Bluetooth A2DP codec picker
   Column {
-    visible: root.primaryBtDevice !== null && root.btCodecOptionRows.length > 0
+    id: btCodecSection
+    visible: root.hasSelectableBtCodecs
+    readonly property bool subRowHasCursor: root.hasCursor && root.cursorSubRow === "btCodec"
+    onSubRowHasCursorChanged: if (subRowHasCursor) root.activeItemChanged(btCodecSection)
     width: parent.width
     spacing: Style.space(5)
 
@@ -485,7 +500,8 @@ Column {
         options: modelData
         value: root.activeBtCodecValue
         busy: root._isPending("bt_codec")
-        hasCursor: root.hasCursor && root.cursorSubRow === "btCodec"
+        hasCursor: btCodecSection.subRowHasCursor
+        moveGate: root.moveGate
         foreground: root.foreground
         background: root.background
         accent: root.accent
@@ -493,7 +509,9 @@ Column {
         fontSize: Style.font.caption
         padY: Style.space(4)
         onPicked: function(val) {
-          root.btCodecRequested(val, root.primaryBtDeviceId)
+          if (!root._isPending("bt_codec")) {
+            root.btCodecRequested(val, root.primaryBtDeviceId)
+          }
         }
         onChipHovered: root.subRowHovered("btCodec")
       }
@@ -502,7 +520,10 @@ Column {
 
   // 4. Dynamic speaker tuning modes (v0.3 presets + v0.2 availableModes fallback)
   Column {
+    id: speakerSection
     visible: root.hasSpeakerModes
+    readonly property bool subRowHasCursor: root.hasCursor && root.cursorSubRow === "speakers"
+    onSubRowHasCursorChanged: if (subRowHasCursor) root.activeItemChanged(speakerSection)
     width: parent.width
     spacing: Style.space(5)
 
@@ -549,14 +570,17 @@ Column {
         options: modelData
         value: root.effectiveAudioMode
         busy: root._isPending("audio_mode")
-        hasCursor: root.hasCursor && root.cursorSubRow === "speakers"
+        hasCursor: speakerSection.subRowHasCursor
+        moveGate: root.moveGate
         foreground: root.foreground
         background: root.background
         accent: root.accent
         fontFamily: root.fontFamily
         fontSize: Style.font.bodySmall
         onPicked: function(mode) {
-          root.speakerModeRequested(mode, !root.restartFree)
+          if (mode !== root.effectiveAudioMode && !root._isPending("audio_mode")) {
+            root.speakerModeRequested(mode, !root.restartFree)
+          }
         }
         onChipHovered: root.subRowHovered("speakers")
       }

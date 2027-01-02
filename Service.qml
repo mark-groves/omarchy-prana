@@ -76,18 +76,25 @@ Item {
 
   // Phase 3 capability, triage, audio v3, display & bundle state
   property string pranaVersion: ""
+  property bool _versionProbed: false
   property bool supportsV3: true
   property bool fixSupported: true
+  property bool explainSupported: true
   property bool audioV3Supported: true
   property bool displaySupported: true
   property var explainData: null
   property bool explainLoading: false
   property bool explainLoaded: false
+  property int _explainReqSerial: 0
+  property string _explainFindingsSig: ""
   property double _explainLastFetchMs: 0
   property var audioHealthData: null
   property var audioBtData: null
   property var audioListData: null
+  property double _audioV3LastFetchMs: 0
   property var displayData: null
+  property string activeDisplayMode: ""
+  property double _displayLastFetchMs: 0
   property string lastBundlePath: ""
 
   // Per-control pending & optimistic UI maps (reassigned whole for QML reactivity)
@@ -103,7 +110,8 @@ Item {
     profileListProc.running ||
     mutationProc.running ||
     readOnlyJsonProc.running ||
-    textCmdProc.running
+    textCmdProc.running ||
+    clipProc.running
   )
   readonly property bool hasData: doctorData !== null
   readonly property bool hasError: errorKey !== ""
@@ -128,6 +136,7 @@ Item {
   property var _mutationState: ({})
   property var _readOnlyState: ({})
   property var _textCmdState: ({})
+  property var _clipState: ({})
 
   // Daemon socket backoff & RPC queue state
   readonly property var _backoffStepsMs: [2000, 4000, 8000, 16000, 30000, 60000]
@@ -141,13 +150,14 @@ Item {
   property var _rpcQueue: []
   property var _rpcCurrent: null
 
-  // Coalesced mutation queue & Phase 3 read-only JSON / text queues
+  // Coalesced mutation queue & Phase 3 read-only JSON / text / clipboard runners
   property var _mutationQueue: []
   property var _activeMutation: null
   property var _readOnlyQueue: []
   property var _activeReadOnly: null
   property var _textCmdQueue: []
   property var _activeTextCmd: null
+  property var _activeClip: null
 
   // ---------------------------------------------------------------------------
   // Settings & Panel Lifecycle Helpers
@@ -185,20 +195,33 @@ Item {
       scenesSupported = true
       scenesLoaded = false
       pranaVersion = ""
+      _versionProbed = false
       supportsV3 = true
       fixSupported = true
+      explainSupported = true
       audioV3Supported = true
       displaySupported = true
+      explainData = null
       explainLoaded = false
       explainLoading = false
+      _explainReqSerial += 1
+      _explainFindingsSig = ""
       _explainLastFetchMs = 0
-      explainData = null
       audioHealthData = null
       audioBtData = null
       audioListData = null
+      _audioV3LastFetchMs = 0
       displayData = null
+      activeDisplayMode = ""
+      _displayLastFetchMs = 0
+      _dropStaleReadOnlyQueueForBinary(root.pranaBinary)
       probeVersion()
-      refreshAll(false)
+      refreshAll(false, true)
+      if (openPanelCount > 0) {
+        refreshScenes(true)
+        refreshAudioV3(true)
+        refreshDisplay(true)
+      }
     }
   }
 
@@ -221,17 +244,9 @@ Item {
     var wasClosed = openPanelCount === 0
     openPanelCount += 1
     if (wasClosed) {
+      if (!_versionProbed) probeVersion()
       refreshAll(false)
       if (!scenesLoaded && scenesSupported) refreshScenes(false)
-      refreshAudioV3(false)
-      refreshDisplay(false)
-      if (doctorData && (
-        doctorData.warnCount > 0 ||
-        doctorData.failCount > 0 ||
-        (Array.isArray(doctorData.findings) && doctorData.findings.length > 0)
-      )) {
-        refreshExplain(false)
-      }
       if (daemonEnabled && !sessionLocked) {
         if (daemonConnected) {
           pingDaemon()
@@ -407,12 +422,17 @@ Item {
   // ---------------------------------------------------------------------------
   // Status, Legacy Fallback, GPU Clients & Scenes Probes
   // ---------------------------------------------------------------------------
-  function refreshAll(preserveControlError) {
+  function refreshAll(preserveControlError, skipPhase3) {
     if (!preserveControlError) {
       controlErrorCode = 0
       controlErrorTag = ""
       controlErrorMessage = ""
       legacyFallback = false
+      if (!skipPhase3 && openPanelCount > 0) {
+        if (audioV3Supported) refreshAudioV3(false)
+        if (displaySupported) refreshDisplay(false)
+        if (explainSupported && _hasDoctorIssues(doctorData)) refreshExplain(false)
+      }
     }
     if (legacyFallback) {
       refreshLegacy()
@@ -433,6 +453,13 @@ Item {
     statusProc.running = true
   }
 
+  function ipcRefresh() {
+    refreshAll(false, true)
+    if (audioV3Supported) refreshAudioV3(true)
+    if (displaySupported) refreshDisplay(true)
+    if (explainSupported && _hasDoctorIssues(doctorData)) refreshExplain(true)
+  }
+
   function _finishStatusProc(state) {
     if (state.timedOut) {
       initialLoading = false
@@ -444,6 +471,7 @@ Item {
 
     var parsed = Model.parseStatus(state.stdoutText)
     if (parsed) {
+      var prevAcOnline = doctorData !== null ? (doctorData.acOnline === true) : null
       initialLoading = false
       errorKey = ""
       errorDetail = ""
@@ -477,13 +505,13 @@ Item {
         }
       }
       _clearAllOptimisticIfIdle()
-      if (openPanelCount > 0 && !explainLoaded && (
-        parsed.doctor.findings.length > 0 ||
-        parsed.doctor.warnCount > 0 ||
-        parsed.doctor.failCount > 0
-      )) {
-        refreshExplain(false)
+      if (prevAcOnline !== null && prevAcOnline !== (parsed.doctor.acOnline === true)) {
+        activeDisplayMode = ""
+        if (openPanelCount > 0 && displaySupported) {
+          refreshDisplay(true)
+        }
       }
+      _syncExplainForDoctor(parsed.doctor)
     } else if (state.exitCode === 2 && (!state.stdoutText || state.stdoutText.trim().length === 0)) {
       legacyFallback = true
       refreshPending = false
@@ -591,25 +619,69 @@ Item {
   // ---------------------------------------------------------------------------
   // Phase 3 Version Probing & Lazy Triage / Audio v3 / Display Probes
   // ---------------------------------------------------------------------------
-  function probeVersion() {
-    var expectedBin = root.pranaBinary
-    runReadOnlyText(["--version"], function(stdoutText, err, meta) {
-      if (root.pranaBinary !== expectedBin) return
-      if (err || !stdoutText) return
-      var parsed = Model.parsePranaVersion(stdoutText)
-      if (!parsed) return
-      root.pranaVersion = parsed.raw
-      root.supportsV3 = parsed.isV3
-      if (!parsed.isV3) {
-        root.fixSupported = false
-        root.audioV3Supported = false
-        root.displaySupported = false
-        root.audioHealthData = null
-        root.audioBtData = null
-        root.audioListData = null
-        root.displayData = null
+  function _isUnsupportedSubcommand(stdoutText, stderrText, exitCode, timedOut) {
+    if (timedOut || exitCode !== 2) return false
+    var out = String(stdoutText || "").trim()
+    if (out.length === 0) {
+      return /unrecognized subcommand|unexpected argument/i.test(String(stderrText || ""))
+    }
+    var errEnv = Model.parseControlError(out, exitCode)
+    return !!(errEnv && errEnv.code === "INVALID_ARGUMENTS")
+  }
+
+  function _isCapabilitySupported(capability) {
+    if (!capability) return true
+    if (capability === "audioV3") return audioV3Supported
+    if (capability === "display") return displaySupported
+    if (capability === "explain") return explainSupported
+    if (capability === "v3") return supportsV3
+    return true
+  }
+
+  function _hasDoctorIssues(doc) {
+    if (!doc || typeof doc !== "object") return false
+    if (Model.nonNegInt(doc.warnCount) > 0 || Model.nonNegInt(doc.failCount) > 0) return true
+    return !!(doc.findings && typeof doc.findings.length === "number" && doc.findings.length > 0)
+  }
+
+  function _findingsSignature(doc) {
+    if (!doc || typeof doc !== "object") return ""
+    var parts = [
+      String(Model.nonNegInt(doc.warnCount)),
+      String(Model.nonNegInt(doc.failCount))
+    ]
+    var list = doc.findings
+    if (list && typeof list.length === "number") {
+      for (var i = 0; i < list.length; i++) {
+        var f = list[i]
+        if (!f || typeof f !== "object") continue
+        parts.push(String(f.id || "") + ":" + String(f.severity || "") + ":" + String(f.title || ""))
       }
-    })
+    }
+    return parts.join("|")
+  }
+
+  function _syncExplainForDoctor(doc) {
+    if (!_hasDoctorIssues(doc)) {
+      _explainReqSerial += 1
+      explainLoading = false
+      explainData = null
+      explainLoaded = false
+      _explainFindingsSig = ""
+      _explainLastFetchMs = 0
+      return
+    }
+    var sig = _findingsSignature(doc)
+    if (sig !== _explainFindingsSig) {
+      _explainFindingsSig = sig
+      explainLoaded = false
+      _explainLastFetchMs = 0
+      if (openPanelCount > 0 && explainSupported) {
+        refreshExplain(true)
+      }
+    } else if (openPanelCount > 0 && explainSupported && !explainLoaded && !explainLoading) {
+      refreshExplain(false)
+    }
   }
 
   function _markAudioV3Unsupported() {
@@ -617,77 +689,141 @@ Item {
     audioHealthData = null
     audioBtData = null
     audioListData = null
+    _audioV3LastFetchMs = 0
+    _pruneUnsupportedReadOnlyQueue()
+  }
+
+  function _markDisplayUnsupported() {
+    displaySupported = false
+    displayData = null
+    activeDisplayMode = ""
+    _displayLastFetchMs = 0
+    _pruneUnsupportedReadOnlyQueue()
+  }
+
+  function _markExplainUnsupported() {
+    explainSupported = false
+    explainData = null
+    explainLoaded = false
+    explainLoading = false
+    _explainReqSerial += 1
+    _explainLastFetchMs = 0
+    _pruneUnsupportedReadOnlyQueue()
+  }
+
+  function _markV3Unsupported() {
+    supportsV3 = false
+    fixSupported = false
+    _markAudioV3Unsupported()
+    _markDisplayUnsupported()
+  }
+
+  function probeVersion() {
+    var expectedBin = root.pranaBinary
+    runReadOnlyText(["--version"], function(stdoutText, err, meta) {
+      if (root.pranaBinary !== expectedBin) return
+      if (err || !stdoutText) return
+      var parsed = Model.parsePranaVersion(stdoutText)
+      if (!parsed) return
+      root._versionProbed = true
+      root.pranaVersion = parsed.raw
+      root.supportsV3 = parsed.isV3
+      if (!parsed.isV3) {
+        root._markV3Unsupported()
+      }
+    })
   }
 
   function refreshExplain(force) {
-    if (explainLoading) return false
+    if (!explainSupported) return false
+    if (explainLoading && !force) return false
     var now = Date.now()
     if (!force && explainLoaded && (now - _explainLastFetchMs) < 5000) return false
+    _explainReqSerial += 1
+    var reqSerial = _explainReqSerial
     explainLoading = true
     var expectedBin = root.pranaBinary
     var started = runReadOnlyJson(["explain", "--json"], function(parsed, err, meta) {
       if (root.pranaBinary !== expectedBin) return
-      root.explainLoading = false
-      root._explainLastFetchMs = Date.now()
+      var isLatest = (reqSerial === root._explainReqSerial)
+      if (isLatest) root.explainLoading = false
+      if (meta && meta.unsupported) {
+        root._markExplainUnsupported()
+        return
+      }
+      if (!isLatest) return
       var normalized = parsed ? Model.parseExplain(parsed) : null
       if (normalized) {
+        root._explainLastFetchMs = Date.now()
         root.explainData = normalized
         root.explainLoaded = true
-      } else if (meta && meta.unsupported) {
-        root.explainData = null
-        root.explainLoaded = true
       }
-    })
-    if (!started) explainLoading = false
+    }, { key: "explain", force: !!force, capability: "explain" })
+    if (!started && reqSerial === _explainReqSerial) explainLoading = false
     return started
   }
 
   function refreshAudioV3(force) {
     if (!audioV3Supported) return false
+    var loaded = audioHealthData !== null || audioBtData !== null || audioListData !== null
+    if (!force && loaded && (Date.now() - _audioV3LastFetchMs) < 2000) return false
     var expectedBin = root.pranaBinary
-    runReadOnlyJson(["audio", "health", "--json"], function(parsed, err, meta) {
+    var f = !!force
+    var q1 = runReadOnlyJson(["audio", "health", "--json"], function(parsed, err, meta) {
       if (root.pranaBinary !== expectedBin || !root.audioV3Supported) return
       if (meta && meta.unsupported) {
         root._markAudioV3Unsupported()
         return
       }
       var normalized = parsed ? Model.parseAudioHealth(parsed) : null
-      if (normalized) root.audioHealthData = normalized
-    })
-    runReadOnlyJson(["audio", "bt", "--json"], function(parsed, err, meta) {
+      if (normalized) {
+        root.audioHealthData = normalized
+        root._audioV3LastFetchMs = Date.now()
+      }
+    }, { key: "audio_health", force: f, capability: "audioV3" })
+    var q2 = runReadOnlyJson(["audio", "bt", "--json"], function(parsed, err, meta) {
       if (root.pranaBinary !== expectedBin || !root.audioV3Supported) return
       if (meta && meta.unsupported) {
         root._markAudioV3Unsupported()
         return
       }
       var normalized = parsed ? Model.parseAudioBt(parsed) : null
-      if (normalized) root.audioBtData = normalized
-    })
-    runReadOnlyJson(["audio", "list", "--json"], function(parsed, err, meta) {
+      if (normalized) {
+        root.audioBtData = normalized
+        root._audioV3LastFetchMs = Date.now()
+      }
+    }, { key: "audio_bt", force: f, capability: "audioV3" })
+    var q3 = runReadOnlyJson(["audio", "list", "--json"], function(parsed, err, meta) {
       if (root.pranaBinary !== expectedBin || !root.audioV3Supported) return
       if (meta && meta.unsupported) {
         root._markAudioV3Unsupported()
         return
       }
       var normalized = parsed ? Model.parseAudioList(parsed) : null
-      if (normalized) root.audioListData = normalized
-    })
-    return true
+      if (normalized) {
+        root.audioListData = normalized
+        root._audioV3LastFetchMs = Date.now()
+      }
+    }, { key: "audio_list", force: f, capability: "audioV3" })
+    return q1 || q2 || q3
   }
 
   function refreshDisplay(force) {
     if (!displaySupported) return false
+    if (!force && displayData !== null && (Date.now() - _displayLastFetchMs) < 2000) return false
     var expectedBin = root.pranaBinary
     return runReadOnlyJson(["display", "status", "--json"], function(parsed, err, meta) {
       if (root.pranaBinary !== expectedBin || !root.displaySupported) return
       if (meta && meta.unsupported) {
-        root.displaySupported = false
-        root.displayData = null
+        root._markDisplayUnsupported()
         return
       }
       var normalized = parsed ? Model.parseDisplayStatus(parsed) : null
-      if (normalized) root.displayData = normalized
-    })
+      if (normalized) {
+        root.displayData = normalized
+        root._displayLastFetchMs = Date.now()
+      }
+    }, { key: "display_status", force: !!force, capability: "display" })
   }
 
   // ---------------------------------------------------------------------------
@@ -863,6 +999,10 @@ Item {
       ev.eventType === "thermal_clamp_changed" ||
       ev.eventType === "ppd_drift_changed"
     ) {
+      if (ev.eventType === "ac_changed") {
+        activeDisplayMode = ""
+        if (displaySupported) refreshDisplay(true)
+      }
       refreshAll(true)
       return
     }
@@ -1089,10 +1229,7 @@ Item {
     var spec = _activeMutation
     var ok = false
     var result = null
-    var isUnsupportedSubcmd = !state.timedOut &&
-      state.exitCode === 2 &&
-      (!state.stdoutText || state.stdoutText.trim().length === 0) &&
-      /unrecognized subcommand|unexpected argument/i.test(state.stderrText || "")
+    var isUnsupportedSubcmd = _isUnsupportedSubcommand(state.stdoutText, state.stderrText, state.exitCode, state.timedOut)
 
     if (state.timedOut) {
       controlErrorCode = 124
@@ -1141,9 +1278,11 @@ Item {
           controlErrorCode = state.exitCode !== 0 ? state.exitCode : 1
           controlErrorTag = "ROLLED_BACK"
           controlErrorMessage = result.firstDetail || "Fix rolled back after verification"
-        } else if (result && (result.failedCount > 0 || result.refusedCount > 0 || !result.ok)) {
+        } else if (result && (result.unknownIds.length > 0 || result.failedCount > 0 || result.refusedCount > 0 || !result.ok)) {
           controlErrorCode = state.exitCode !== 0 ? state.exitCode : 1
-          controlErrorTag = result.refusedCount > 0 ? "REFUSED" : "FIX_FAILED"
+          controlErrorTag = result.unknownIds.length > 0
+            ? "UNKNOWN_ID"
+            : (result.refusedCount > 0 ? "REFUSED" : "FIX_FAILED")
           controlErrorMessage = result.firstDetail || Model.sanitizePlainText(state.stderrText, 140)
         } else if (result) {
           ok = true
@@ -1177,7 +1316,7 @@ Item {
         } else if (result) {
           controlErrorCode = state.exitCode !== 0 ? state.exitCode : 1
           controlErrorTag = result.code || "BT_CODEC_FAILED"
-          controlErrorMessage = result.message || result.note || Model.sanitizePlainText(state.stderrText, 140)
+          controlErrorMessage = result.message || result.note || Model.sanitizePlainText(state.stderrText, 140) || (!result.verified ? "Bluetooth codec switch could not be verified" : "")
         } else if (state.exitCode !== 0) {
           controlErrorCode = state.exitCode
           controlErrorTag = ""
@@ -1191,8 +1330,7 @@ Item {
       }
     } else if (spec && spec.isDisplaySwitch) {
       if (isUnsupportedSubcmd) {
-        displaySupported = false
-        displayData = null
+        _markDisplayUnsupported()
         controlErrorCode = 2
         controlErrorTag = "UNSUPPORTED"
         controlErrorMessage = "Requires Prana 0.3.0"
@@ -1237,6 +1375,12 @@ Item {
       }
     }
 
+    if (spec && spec.isProfileApply && ok) {
+      activeDisplayMode = ""
+      if (audioV3Supported) refreshAudioV3(true)
+      if (displaySupported) refreshDisplay(true)
+    }
+
     if (spec && spec.key && !_hasQueuedKey(spec.key)) {
       _setControlPending(spec.key, false)
     }
@@ -1258,9 +1402,56 @@ Item {
     Qt.callLater(root._drainMutationQueue)
   }
 
+  function _notifyReadOnlyCallbacks(req, parsed, err, meta) {
+    if (!req || !Array.isArray(req.callbacks)) return
+    for (var i = 0; i < req.callbacks.length; i++) {
+      var cb = req.callbacks[i]
+      if (typeof cb === "function") {
+        try { cb(parsed, err, meta) } catch (e) { console.warn("prana readOnlyJson callback failed:", e) }
+      }
+    }
+  }
+
+  function _pruneUnsupportedReadOnlyQueue() {
+    if (_readOnlyQueue.length === 0) return
+    var kept = []
+    var dropped = []
+    for (var i = 0; i < _readOnlyQueue.length; i++) {
+      var req = _readOnlyQueue[i]
+      if (req && !_isCapabilitySupported(req.capability)) {
+        dropped.push(req)
+      } else if (req) {
+        kept.push(req)
+      }
+    }
+    if (dropped.length === 0) return
+    _readOnlyQueue = kept
+    var meta = { exitCode: 2, timedOut: false, stderrText: "", unsupported: true }
+    for (var j = 0; j < dropped.length; j++) {
+      _notifyReadOnlyCallbacks(dropped[j], null, "unsupported", meta)
+    }
+  }
+
+  function _dropStaleReadOnlyQueueForBinary(currentBin) {
+    if (_readOnlyQueue.length === 0) return
+    var kept = []
+    var dropped = []
+    for (var i = 0; i < _readOnlyQueue.length; i++) {
+      var req = _readOnlyQueue[i]
+      if (req && req.binary === currentBin) kept.push(req)
+      else if (req) dropped.push(req)
+    }
+    if (dropped.length === 0) return
+    _readOnlyQueue = kept
+    var meta = { exitCode: -1, timedOut: false, stderrText: "", unsupported: false }
+    for (var j = 0; j < dropped.length; j++) {
+      _notifyReadOnlyCallbacks(dropped[j], null, "binary changed", meta)
+    }
+  }
+
   // Phase 3 Extension Hook: bounded async read-only `prana <args...>` JSON runner
-  // with stdout/stderr/exit synchronization and a 12-second watchdog.
-  function runReadOnlyJson(args, callback) {
+  // with key deduplication, capability pruning, stdout/stderr/exit sync, and a 12s watchdog.
+  function runReadOnlyJson(args, callback, opts) {
     if (!Array.isArray(args)) {
       if (typeof callback === "function") {
         callback(null, "invalid arguments", { exitCode: -1, timedOut: false, stderrText: "", unsupported: false })
@@ -1277,15 +1468,58 @@ Item {
       }
       cleanArgs.push(args[i])
     }
+    var capability = (opts && typeof opts.capability === "string") ? opts.capability : ""
+    if (!_isCapabilitySupported(capability)) {
+      if (typeof callback === "function") {
+        try {
+          callback(null, "unsupported", { exitCode: 2, timedOut: false, stderrText: "", unsupported: true })
+        } catch (e) {}
+      }
+      return false
+    }
+    var key = (opts && opts.key) ? String(opts.key) : cleanArgs.join("\u001F")
+    var force = !!(opts && opts.force)
+    var bin = root.pranaBinary
+
+    if (!force && _activeReadOnly && _activeReadOnly.key === key && _activeReadOnly.binary === bin) {
+      if (typeof callback === "function") _activeReadOnly.callbacks.push(callback)
+      return true
+    }
+
+    for (var q = 0; q < _readOnlyQueue.length; q++) {
+      var queued = _readOnlyQueue[q]
+      if (queued && queued.key === key && queued.binary === bin) {
+        if (force) {
+          queued.argv = [bin].concat(cleanArgs)
+          queued.capability = capability
+        }
+        if (typeof callback === "function") queued.callbacks.push(callback)
+        return true
+      }
+    }
+
+    if (_readOnlyQueue.length >= 16) {
+      if (typeof callback === "function") {
+        try {
+          callback(null, "queue full", { exitCode: -1, timedOut: false, stderrText: "", unsupported: false })
+        } catch (e) {}
+      }
+      return false
+    }
+
     _readOnlyQueue.push({
-      argv: [root.pranaBinary].concat(cleanArgs),
-      callback: typeof callback === "function" ? callback : null
+      key: key,
+      binary: bin,
+      capability: capability,
+      argv: [bin].concat(cleanArgs),
+      callbacks: typeof callback === "function" ? [callback] : []
     })
     if (!_activeReadOnly) _drainReadOnlyQueue()
     return true
   }
 
   function _drainReadOnlyQueue() {
+    _pruneUnsupportedReadOnlyQueue()
     if (_activeReadOnly || _readOnlyQueue.length === 0) return
     var req = _readOnlyQueue.shift()
     _activeReadOnly = req
@@ -1302,13 +1536,10 @@ Item {
   function _finishReadOnlyProc(state) {
     var req = _activeReadOnly
     _activeReadOnly = null
-    if (req && req.callback) {
+    if (req) {
       var parsed = state.timedOut ? null : Model.safeJsonParse(state.stdoutText)
       var stderrClean = Model.sanitizePlainText(state.stderrText, 160)
-      var unsupported = !state.timedOut &&
-        state.exitCode === 2 &&
-        (!state.stdoutText || state.stdoutText.trim().length === 0) &&
-        /unrecognized subcommand|unexpected argument/i.test(state.stderrText || "")
+      var unsupported = _isUnsupportedSubcommand(state.stdoutText, state.stderrText, state.exitCode, state.timedOut)
       var err = null
       if (state.timedOut) {
         err = "timeout"
@@ -1323,7 +1554,7 @@ Item {
         stderrText: stderrClean,
         unsupported: unsupported
       }
-      try { req.callback(parsed, err, meta) } catch (e) { console.warn("prana readOnlyJson callback failed:", e) }
+      _notifyReadOnlyCallbacks(req, parsed, err, meta)
     }
     Qt.callLater(root._drainReadOnlyQueue)
   }
@@ -1359,8 +1590,11 @@ Item {
     if (_activeTextCmd || _textCmdQueue.length === 0) return
     var req = _textCmdQueue.shift()
     _activeTextCmd = req
-    _textCmdState = _newProcState()
+    var tcState = _newProcState()
+    _textCmdState = tcState
+    textCmdProc.activeRunId = tcState.runId
     textCmdFallbackTimer.stop()
+    textCmdWatchdogTimer.activeRunId = tcState.runId
     textCmdWatchdogTimer.restart()
     textCmdProc.command = req.argv
     textCmdProc.running = true
@@ -1372,10 +1606,7 @@ Item {
     if (req && req.callback) {
       var outText = state.timedOut ? "" : String(state.stdoutText || "")
       var stderrClean = Model.sanitizePlainText(state.stderrText, 160)
-      var unsupported = !state.timedOut &&
-        state.exitCode === 2 &&
-        outText.trim().length === 0 &&
-        /unrecognized subcommand|unexpected argument/i.test(state.stderrText || "")
+      var unsupported = _isUnsupportedSubcommand(outText, state.stderrText, state.exitCode, state.timedOut)
       var err = null
       if (state.timedOut) {
         err = "timeout"
@@ -1391,6 +1622,48 @@ Item {
       try { req.callback(outText, err, meta) } catch (e) { console.warn("prana readOnlyText callback failed:", e) }
     }
     Qt.callLater(root._drainTextCmdQueue)
+  }
+
+  function _copyTextToClipboard(text, callback) {
+    if (clipProc.running) {
+      if (typeof callback === "function") {
+        try { callback({ ok: false, error: "Clipboard copy already in progress" }) } catch (e) {}
+      }
+      return false
+    }
+    var clipState = _newProcState()
+    _clipState = clipState
+    _activeClip = { callback: typeof callback === "function" ? callback : null }
+    clipProc.activeRunId = clipState.runId
+    clipProc.payload = String(text || "")
+    clipProc.stdinEnabled = true
+    clipFallbackTimer.stop()
+    clipWatchdogTimer.activeRunId = clipState.runId
+    clipWatchdogTimer.restart()
+    clipProc.command = ["wl-copy"]
+    clipProc.running = true
+    return true
+  }
+
+  function _finishClipProc(state) {
+    var active = _activeClip
+    _activeClip = null
+    clipProc.payload = ""
+    clipProc.stdinEnabled = false
+    var ok = !state.timedOut && state.exitCode === 0
+    var errMsg = ""
+    if (!ok) {
+      errMsg = state.timedOut
+        ? "Clipboard copy timed out (wl-copy)"
+        : (Model.sanitizePlainText(state.stderrText, 80) || "Clipboard copy failed (wl-copy)")
+    }
+    if (active && typeof active.callback === "function") {
+      try {
+        active.callback(ok ? { ok: true } : { ok: false, error: errMsg })
+      } catch (e) {
+        console.warn("prana clip callback failed:", e)
+      }
+    }
   }
 
   // Phase 3 Extension Hook: launch an interactive prana command in Omarchy's
@@ -1548,6 +1821,32 @@ Item {
     })
   }
 
+  function _syncOptimisticAudioList(mode) {
+    if (!audioListData || typeof audioListData !== "object") return
+    var nextPresets = []
+    var prevPresets = audioListData.presets
+    if (prevPresets && typeof prevPresets.length === "number") {
+      for (var i = 0; i < prevPresets.length; i++) {
+        var p = prevPresets[i]
+        if (!p || typeof p !== "object") continue
+        nextPresets.push({
+          name: p.name,
+          label: p.label,
+          kind: p.kind,
+          active: p.name === mode
+        })
+      }
+    }
+    audioListData = {
+      active: mode,
+      presets: nextPresets,
+      availableModes: audioListData.availableModes,
+      customPresets: audioListData.customPresets,
+      filterUnit: audioListData.filterUnit,
+      restartFree: audioListData.restartFree
+    }
+  }
+
   function setAudioMode(mode) {
     var customPresets = audioListData && audioListData.customPresets && typeof audioListData.customPresets.length === "number"
       ? audioListData.customPresets
@@ -1561,7 +1860,13 @@ Item {
       optimisticValue: mode,
       onComplete: function(info) {
         if (info && info.coalesced) return
-        if (root.audioV3Supported && root.openPanelCount > 0) {
+        if (info && info.ok && !root._hasQueuedOptimisticKey("audio_mode")) {
+          root._syncOptimisticAudioList(mode)
+          if (root.audioListData) {
+            root._clearOptimistic("audio_mode")
+          }
+        }
+        if (root.audioV3Supported) {
           root.refreshAudioV3(true)
         }
       }
@@ -1581,9 +1886,7 @@ Item {
       isFixApply: true,
       onComplete: function(info) {
         if (info && info.coalesced) return
-        var unsupported = info && !info.timedOut && info.exitCode === 2 &&
-          (!info.stdoutText || info.stdoutText.trim().length === 0) &&
-          /unrecognized subcommand|unexpected argument/i.test(info.stderrText || "")
+        var unsupported = info && root._isUnsupportedSubcommand(info.stdoutText, info.stderrText, info.exitCode, info.timedOut)
         if (unsupported) {
           root.fixSupported = false
           root.showOsd(Model.ICON_WRENCH, "Safe fix requires Prana 0.3.0")
@@ -1599,6 +1902,8 @@ Item {
           root.showOsd(Model.ICON_WRENCH, report.message || "Safe fix failed")
         } else if (report && report.rolledBackCount > 0) {
           root.showOsd(Model.ICON_WRENCH, report.firstDetail || "Fix rolled back")
+        } else if (report && report.unknownIds.length > 0) {
+          root.showOsd(Model.ICON_WRENCH, report.firstDetail || "Unknown remediation ID")
         } else if (report && report.ok && report.appliedCount > 0) {
           root.showOsd(Model.ICON_WRENCH, "Safe fix applied")
         } else if (report && (report.failedCount > 0 || report.refusedCount > 0 || !report.ok)) {
@@ -1608,7 +1913,7 @@ Item {
         } else {
           root.showOsd(Model.ICON_WRENCH, "Safe fix failed")
         }
-        root.refreshExplain(true)
+        if (root.explainSupported) root.refreshExplain(true)
         if (typeof onResult === "function") {
           try { onResult(report) } catch (e) {}
         }
@@ -1617,7 +1922,10 @@ Item {
   }
 
   function setBluetoothCodec(codec, deviceId, onResult) {
-    if (!audioV3Supported) return false
+    if (!audioV3Supported) {
+      showOsd(Model.ICON_BLUETOOTH_AUDIO, "Requires Prana 0.3.0")
+      return false
+    }
     var targetDeviceId = (deviceId !== undefined && deviceId !== null && deviceId !== "" && Number(deviceId) > 0)
       ? deviceId
       : undefined
@@ -1629,6 +1937,13 @@ Item {
       isBtCodec: true,
       onComplete: function(info) {
         if (info && info.coalesced) return
+        if (info && root._isUnsupportedSubcommand(info.stdoutText, info.stderrText, info.exitCode, info.timedOut)) {
+          root.showOsd(Model.ICON_BLUETOOTH_AUDIO, "Requires Prana 0.3.0")
+          if (typeof onResult === "function") {
+            try { onResult(null) } catch (e) {}
+          }
+          return
+        }
         var report = (info && info.result) || Model.parseAudioBtCodecReport(info ? info.stdoutText : "", info ? info.exitCode : 1)
         if (info && info.timedOut) {
           root.showOsd(Model.ICON_BLUETOOTH_AUDIO, "Bluetooth codec switch timed out")
@@ -1680,7 +1995,10 @@ Item {
   }
 
   function switchDisplayMode(mode, onResult) {
-    if (!displaySupported) return false
+    if (!displaySupported) {
+      showOsd(Model.ICON_MONITOR, "Requires Prana 0.3.0")
+      return false
+    }
     var argv = Model.buildDisplaySwitchCommand(root.pranaBinary, mode)
     if (!argv) return false
     return runMutation({
@@ -1689,10 +2007,18 @@ Item {
       isDisplaySwitch: true,
       onComplete: function(info) {
         if (info && info.coalesced) return
+        if (info && root._isUnsupportedSubcommand(info.stdoutText, info.stderrText, info.exitCode, info.timedOut)) {
+          root.showOsd(Model.ICON_MONITOR, "Requires Prana 0.3.0")
+          if (typeof onResult === "function") {
+            try { onResult(null) } catch (e) {}
+          }
+          return
+        }
         var report = (info && info.result) || Model.parseDisplayAcSwitchReport(info ? info.stdoutText : "", info ? info.exitCode : 1)
         if (info && info.timedOut) {
           root.showOsd(Model.ICON_MONITOR, "Display switch timed out")
         } else if (report && report.ok && report.applied) {
+          root.activeDisplayMode = report.resolvedMode || mode
           var detail = report.targetHz !== null
             ? (Math.round(report.targetHz) + " Hz")
             : (report.resolvedMode || report.requestedMode || mode)
@@ -1716,9 +2042,24 @@ Item {
 
   function captureBundle(onResult) {
     if (isControlPending("bundle")) return false
-    var outDir = Model.buildBundleOutputPath(Quickshell.env("HOME"), Date.now())
+    var outDir = Model.buildBundleOutputPath(
+      Quickshell.env("HOME"),
+      Date.now(),
+      Quickshell.env("XDG_STATE_HOME"),
+      Quickshell.env("XDG_RUNTIME_DIR")
+    )
     var argv = Model.buildBundleCommand(root.pranaBinary, outDir)
-    if (!argv) return false
+    if (!argv) {
+      var dirErr = "No private output directory available for bundle"
+      controlErrorCode = 1
+      controlErrorTag = "BUNDLE_DIR"
+      controlErrorMessage = Model.sanitizePlainText(dirErr, 140)
+      showOsd(Model.ICON_BUNDLE, dirErr)
+      if (typeof onResult === "function") {
+        try { onResult(null) } catch (e) {}
+      }
+      return false
+    }
     _setControlPending("bundle", true)
     var started = runReadOnlyJson(argv.slice(1), function(parsed, err, meta) {
       root._setControlPending("bundle", false)
@@ -1745,7 +2086,7 @@ Item {
       if (typeof onResult === "function") {
         try { onResult(report) } catch (e) {}
       }
-    })
+    }, { key: "bundle", force: true })
     if (!started) _setControlPending("bundle", false)
     return started
   }
@@ -1760,9 +2101,9 @@ Item {
     if (!argv) return false
     _setControlPending("passport", true)
     var started = runReadOnlyText(argv.slice(1), function(stdoutText, err, meta) {
-      root._setControlPending("passport", false)
       if (meta && meta.unsupported) {
-        root.supportsV3 = false
+        root._setControlPending("passport", false)
+        root._markV3Unsupported()
         root.showOsd(Model.ICON_COPY, "Passport requires Prana 0.3.0")
         if (typeof onResult === "function") {
           try { onResult({ ok: false, error: "unsupported" }) } catch (e) {}
@@ -1776,6 +2117,7 @@ Item {
         stdoutText.length > Model.MAX_JSON_BYTES ||
         stdoutText.indexOf("\u0000") !== -1
       ) {
+        root._setControlPending("passport", false)
         var errMsg = err || "Passport output unavailable"
         root.showOsd(Model.ICON_COPY, errMsg)
         if (typeof onResult === "function") {
@@ -1783,11 +2125,21 @@ Item {
         }
         return
       }
-      Util.execArgv(["wl-copy", "--", stdoutText])
-      root.showOsd(Model.ICON_COPY, "Passport copied to clipboard")
-      if (typeof onResult === "function") {
-        try { onResult({ ok: true }) } catch (e) {}
-      }
+      root._copyTextToClipboard(stdoutText, function(clipRes) {
+        root._setControlPending("passport", false)
+        if (clipRes && clipRes.ok) {
+          root.showOsd(Model.ICON_COPY, "Passport copied to clipboard")
+          if (typeof onResult === "function") {
+            try { onResult({ ok: true }) } catch (e) {}
+          }
+        } else {
+          var clipErr = (clipRes && clipRes.error) ? clipRes.error : "Clipboard copy failed (wl-copy)"
+          root.showOsd(Model.ICON_COPY, clipErr)
+          if (typeof onResult === "function") {
+            try { onResult({ ok: false, error: Model.sanitizePlainText(clipErr, 140) }) } catch (e) {}
+          }
+        }
+      })
     })
     if (!started) _setControlPending("passport", false)
     return started
@@ -1943,7 +2295,12 @@ Item {
         _resetDaemonBackoff()
         _connectSubscriber()
       }
-      if (openPanelCount > 0) refreshAll(true)
+      if (openPanelCount > 0) {
+        refreshAll(true)
+        if (audioV3Supported) refreshAudioV3(true)
+        if (displaySupported) refreshDisplay(true)
+        if (explainSupported && _hasDoctorIssues(doctorData)) refreshExplain(true)
+      }
     }
   }
 
@@ -1972,7 +2329,7 @@ Item {
     id: pranaIpc
     target: "markgroves.prana"
 
-    function refresh(): void { root.refreshAll(true) }
+    function refresh(): void { root.ipcRefresh() }
     function state(): string { return root.ipcStateJson() }
     function open(): void { root.summonPanel() }
     function close(): void { root.hidePanel() }
@@ -2185,10 +2542,18 @@ Item {
     }
     var parsed = Model.parseDoctor(s.stdoutText)
     if (parsed) {
+      var prevAcOnline = root.doctorData !== null ? (root.doctorData.acOnline === true) : null
       root.doctorData = parsed
       root.errorKey = ""
       root.errorDetail = ""
       root._clearAllOptimisticIfIdle()
+      if (prevAcOnline !== null && prevAcOnline !== (parsed.acOnline === true)) {
+        root.activeDisplayMode = ""
+        if (root.openPanelCount > 0 && root.displaySupported) {
+          root.refreshDisplay(true)
+        }
+      }
+      root._syncExplainForDoctor(parsed)
     } else if (s.stdoutText && s.stdoutText.trim().length > 0) {
       root.errorKey = "error.invalidJson"
       root.errorDetail = Model.sanitizePlainText(s.stderrText, 140)
@@ -2648,15 +3013,16 @@ Item {
   // Queued read-only plain-text subprocess runner (`--version`, `passport --markdown`).
   Process {
     id: textCmdProc
+    property int activeRunId: 0
     stdout: StdioCollector {
       id: textCmdStdout
       waitForEnd: true
       onStreamFinished: {
         var st = root._textCmdState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== textCmdProc.activeRunId) return
         st.stdoutText = text
         st.stdoutDone = true
-        root._tryFinalizeProc(st, textCmdFallbackTimer, textCmdWatchdogTimer, root._finishTextCmdProc)
+        root._tryFinalizeProc(st, textCmdProc.activeRunId, textCmdFallbackTimer, textCmdWatchdogTimer, root._finishTextCmdProc)
       }
     }
     stderr: StdioCollector {
@@ -2664,23 +3030,26 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var st = root._textCmdState
-        if (!st || st.finalized) return
+        if (!st || !st.active || st.finalized || st.runId !== textCmdProc.activeRunId) return
         st.stderrText = text
         st.stderrDone = true
-        root._tryFinalizeProc(st, textCmdFallbackTimer, textCmdWatchdogTimer, root._finishTextCmdProc)
+        root._tryFinalizeProc(st, textCmdProc.activeRunId, textCmdFallbackTimer, textCmdWatchdogTimer, root._finishTextCmdProc)
       }
     }
     onExited: function(exitCode) {
       var st = root._textCmdState
-      if (!st || st.finalized) return
+      if (!st || !st.active || st.finalized || st.runId !== textCmdProc.activeRunId) return
       st.exitCode = exitCode
       st.exited = true
-      if (!root._tryFinalizeProc(st, textCmdFallbackTimer, textCmdWatchdogTimer, root._finishTextCmdProc)) {
+      if (!root._tryFinalizeProc(st, textCmdProc.activeRunId, textCmdFallbackTimer, textCmdWatchdogTimer, root._finishTextCmdProc)) {
+        textCmdFallbackTimer.activeRunId = st.runId
         textCmdFallbackTimer.restart()
       }
     }
     onRunningChanged: {
-      if (!running && root._textCmdState && root._textCmdState.active && !root._textCmdState.finalized && !root._textCmdState.exited) {
+      var st = root._textCmdState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === textCmdProc.activeRunId) {
+        textCmdFallbackTimer.activeRunId = st.runId
         textCmdFallbackTimer.restart()
       }
     }
@@ -2690,13 +3059,85 @@ Item {
     id: textCmdFallbackTimer
     interval: 200
     repeat: false
-    onTriggered: root._fallbackFinalizeProc(root._textCmdState, textCmdStdout, textCmdStderr, textCmdWatchdogTimer, root._finishTextCmdProc)
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._textCmdState, activeRunId, textCmdStdout, textCmdStderr, textCmdWatchdogTimer, root._finishTextCmdProc)
   }
 
   Timer {
     id: textCmdWatchdogTimer
     interval: 12000
     repeat: false
-    onTriggered: root._timeoutProc(root._textCmdState, textCmdProc, textCmdFallbackTimer, root._finishTextCmdProc)
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._textCmdState, activeRunId, textCmdProc, textCmdFallbackTimer, root._finishTextCmdProc)
+  }
+
+  // Stdin-piped Wayland clipboard runner (`wl-copy`) with exit-code verification and 5s watchdog.
+  Process {
+    id: clipProc
+    property int activeRunId: 0
+    property string payload: ""
+    stdinEnabled: false
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    stdout: StdioCollector {
+      id: clipStdout
+      waitForEnd: true
+      onStreamFinished: {
+        var st = root._clipState
+        if (!st || !st.active || st.finalized || st.runId !== clipProc.activeRunId) return
+        st.stdoutText = text
+        st.stdoutDone = true
+        root._tryFinalizeProc(st, clipProc.activeRunId, clipFallbackTimer, clipWatchdogTimer, root._finishClipProc)
+      }
+    }
+    stderr: StdioCollector {
+      id: clipStderr
+      waitForEnd: true
+      onStreamFinished: {
+        var st = root._clipState
+        if (!st || !st.active || st.finalized || st.runId !== clipProc.activeRunId) return
+        st.stderrText = text
+        st.stderrDone = true
+        root._tryFinalizeProc(st, clipProc.activeRunId, clipFallbackTimer, clipWatchdogTimer, root._finishClipProc)
+      }
+    }
+    onExited: function(exitCode) {
+      var st = root._clipState
+      if (!st || !st.active || st.finalized || st.runId !== clipProc.activeRunId) return
+      st.exitCode = exitCode
+      st.exited = true
+      if (!root._tryFinalizeProc(st, clipProc.activeRunId, clipFallbackTimer, clipWatchdogTimer, root._finishClipProc)) {
+        clipFallbackTimer.activeRunId = st.runId
+        clipFallbackTimer.restart()
+      }
+    }
+    onRunningChanged: {
+      var st = root._clipState
+      if (!running && st && st.active && !st.finalized && !st.exited && st.runId === clipProc.activeRunId) {
+        clipFallbackTimer.activeRunId = st.runId
+        clipFallbackTimer.restart()
+      }
+    }
+  }
+
+  Timer {
+    id: clipFallbackTimer
+    interval: 200
+    repeat: false
+    property int activeRunId: 0
+    onTriggered: root._fallbackFinalizeProc(root._clipState, activeRunId, clipStdout, clipStderr, clipWatchdogTimer, root._finishClipProc)
+  }
+
+  Timer {
+    id: clipWatchdogTimer
+    interval: 5000
+    repeat: false
+    property int activeRunId: 0
+    onTriggered: root._timeoutProc(root._clipState, activeRunId, clipProc, clipFallbackTimer, root._finishClipProc)
   }
 }

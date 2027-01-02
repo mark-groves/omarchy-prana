@@ -1676,6 +1676,7 @@ test("parseFixReport handles applied, rolled_back, refused_human_gated, unknown_
   }, 2)
   assert.ok(unknown)
   assert.deepEqual(Array.from(unknown.unknownIds), ["REM_NO_SUCH_ID"])
+  assert.equal(unknown.firstDetail, "Unknown remediation ID: REM_NO_SUCH_ID")
 
   const envelope = Model.parseFixReport(JSON.stringify({
     schema_version: 2,
@@ -1842,11 +1843,33 @@ test("parseAudioBt ranks A2DP codecs excluding HFP, falls back to a2dp, bounds d
   assert.ok(many)
   assert.equal(many.devices.length, Model.MAX_BT_DEVICES)
 
+  // HFP profiles (headset-head-unit*, headset_head_unit*, handsfree*) are filtered out
+  // even if they carry an A2DP-shaped codec string.
+  const hfpFiltered = Model.parseAudioBt({
+    hfp_stuck_count: 1,
+    devices: [
+      {
+        device_id: 90,
+        device_name: "bluez_card.11_22",
+        hfp_stuck_warning: true,
+        available_profiles: [
+          { name: "headset-head-unit-msbc", codec: "SBC", available: true },
+          { name: "headset_head_unit_cvsd", codec: "AAC", available: true },
+          { name: "handsfree_head_unit", codec: "LDAC", available: true },
+          { name: "a2dp-sink-sbc", codec: "SBC", available: true }
+        ]
+      }
+    ]
+  })
+  assert.ok(hfpFiltered)
+  assert.deepEqual(Array.from(hfpFiltered.devices[0].availableCodecs), ["sbc"])
+  assert.equal(hfpFiltered.devices[0].bestA2dpCodec, "sbc")
+
   assert.equal(Model.parseAudioBt({ ok: false, error: { code: "NO_BT", message: "missing" } }), null)
   assert.equal(Model.parseAudioBt({}), null)
 })
 
-test("parseAudioBtCodecReport parses verified success, unverified failure, and ErrorEnvelope", () => {
+test("parseAudioBtCodecReport parses verified success, unverified failure without ok field, dry_run, and ErrorEnvelope", () => {
   const ok = Model.parseAudioBtCodecReport(JSON.stringify({
     ok: true,
     verified: true,
@@ -1865,6 +1888,74 @@ test("parseAudioBtCodecReport parses verified success, unverified failure, and E
   assert.equal(ok.deviceId, 84)
   assert.equal(ok.activeCodec, "LDAC")
   assert.equal(ok.description.includes("<"), false)
+
+  // Real prana v0.3 BtCodecReport omits `ok`: verified=false + applied=true MUST be ok=false.
+  const realUnverifiedRc1 = Model.parseAudioBtCodecReport(JSON.stringify({
+    device_id: 84,
+    device_name: "bluez_card.AA_BB",
+    description: "Sony WH-1000XM5",
+    requested_codec: "LDAC",
+    active_profile: "headset-head-unit-msbc",
+    active_codec: "mSBC",
+    target_codec: "LDAC",
+    dry_run: false,
+    applied: true,
+    verified: false,
+    note: "<img src=x>Profile remained on HFP/mSBC after wpctl set-profile"
+  }), 1)
+  assert.ok(realUnverifiedRc1)
+  assert.equal(realUnverifiedRc1.ok, false)
+  assert.equal(realUnverifiedRc1.applied, true)
+  assert.equal(realUnverifiedRc1.verified, false)
+  assert.equal(realUnverifiedRc1.note.includes("<"), false)
+  assert.match(realUnverifiedRc1.note, /HFP\/mSBC/)
+
+  // Even if exitCode is omitted or 0, unverified non-dry-run BtCodecReport without `ok` must be ok=false.
+  const realUnverifiedRc0 = Model.parseAudioBtCodecReport({
+    applied: true,
+    verified: false,
+    dry_run: false,
+    note: "Verification failed"
+  }, 0)
+  assert.ok(realUnverifiedRc0)
+  assert.equal(realUnverifiedRc0.ok, false)
+
+  // Real BtCodecReport without `ok` succeeds when verified=true and exitCode is 0 (or undefined).
+  const realVerified = Model.parseAudioBtCodecReport({
+    applied: true,
+    verified: true,
+    dry_run: false,
+    active_codec: "LDAC"
+  }, 0)
+  assert.ok(realVerified)
+  assert.equal(realVerified.ok, true)
+
+  // Verified payload with non-zero exitCode must still fail.
+  const realVerifiedBadRc = Model.parseAudioBtCodecReport({
+    applied: true,
+    verified: true,
+    dry_run: false
+  }, 1)
+  assert.ok(realVerifiedBadRc)
+  assert.equal(realVerifiedBadRc.ok, false)
+
+  // Dry-run BtCodecReport without `ok` succeeds on exit 0 and fails on non-zero exit.
+  const realDryRunOk = Model.parseAudioBtCodecReport({
+    applied: false,
+    verified: false,
+    dry_run: true,
+    target_codec: "LDAC"
+  }, 0)
+  assert.ok(realDryRunOk)
+  assert.equal(realDryRunOk.ok, true)
+
+  const realDryRunFail = Model.parseAudioBtCodecReport({
+    applied: false,
+    verified: false,
+    dry_run: true
+  }, 1)
+  assert.ok(realDryRunFail)
+  assert.equal(realDryRunFail.ok, false)
 
   const unverified = Model.parseAudioBtCodecReport({
     ok: false,
@@ -2014,12 +2105,49 @@ test("parseDisplayStatus joins monitors with connectors, extracts Hz/VRR/HDR/dGP
   assert.equal(rich.anyDgpuWired, true)
   assert.deepEqual(Array.from(rich.dgpuWiredOutputs), ["DP-1"])
 
+  // Real prana v0.3 emits connector.enabled as "enabled" | "disabled" string.
+  const stringEnabled = Model.parseDisplayStatus({
+    compositor: "none",
+    monitors: [],
+    connectors: [
+      {
+        port_name: "eDP-1",
+        status: null,
+        enabled: "enabled",
+        is_internal: true,
+        gpu_is_dgpu: false,
+        preferred_timing: { width: 3200, height: 2000, refresh_hz_x100: 6000 }
+      },
+      {
+        port_name: "DP-1",
+        status: null,
+        enabled: "enabled",
+        is_internal: false,
+        gpu_is_dgpu: true
+      },
+      {
+        port_name: "HDMI-A-1",
+        status: "disconnected",
+        enabled: "disabled",
+        is_internal: false,
+        gpu_is_dgpu: true
+      }
+    ]
+  })
+  assert.ok(stringEnabled)
+  assert.equal(stringEnabled.hasOutputs, true)
+  assert.ok(stringEnabled.primary)
+  assert.equal(stringEnabled.primary.name, "eDP-1")
+  assert.equal(stringEnabled.primary.refreshHzRounded, 60)
+  assert.equal(stringEnabled.anyDgpuWired, true)
+  assert.deepEqual(Array.from(stringEnabled.dgpuWiredOutputs), ["DP-1"])
+
   // Headless system: compositor "none", empty monitors & disconnected connectors.
   const headless = Model.parseDisplayStatus({
     compositor: "none",
     monitors: [],
     connectors: [
-      { port_name: "DP-1", status: "disconnected", enabled: false, is_internal: false, gpu_is_dgpu: true }
+      { port_name: "DP-1", status: "disconnected", enabled: "disabled", is_internal: false, gpu_is_dgpu: true }
     ]
   })
   assert.ok(headless)
@@ -2090,7 +2218,10 @@ test("parseBundleReport distinguishes bundleWritten from ok=false hardware issue
     issue_count: 2,
     chain_count: 1,
     remediation_count: 1,
-    redaction_policy: "strict-v1"
+    redaction: {
+      policy: "strict-redaction-v2",
+      omitted_fields: ["serial"]
+    }
   }), 1)
   assert.ok(withIssues)
   assert.equal(withIssues.ok, false)
@@ -2100,7 +2231,18 @@ test("parseBundleReport distinguishes bundleWritten from ok=false hardware issue
   assert.equal(withIssues.issueCount, 2)
   assert.equal(withIssues.chainCount, 1)
   assert.equal(withIssues.remediationCount, 1)
+  assert.equal(withIssues.redactionPolicy, "strict-redaction-v2")
   assert.equal(withIssues.files[2].includes("<"), false)
+
+  // Flat redaction_policy fallback remains supported.
+  const flatPolicy = Model.parseBundleReport({
+    ok: true,
+    out_dir: "/home/alice/prana-bundle-1",
+    files: ["status.json"],
+    redaction_policy: "strict-v1"
+  }, 0)
+  assert.ok(flatPolicy)
+  assert.equal(flatPolicy.redactionPolicy, "strict-v1")
 
   const envelope = Model.parseBundleReport(JSON.stringify({
     schema_version: 2,
@@ -2214,14 +2356,18 @@ test("Phase 3 strict command builders enforce allowlists, bounds, and reject inj
     assert.equal(Model.buildDisplaySwitchCommand("prana", badMode), null)
   }
 
-  // buildBundleOutputPath & buildBundleCommand
+  // buildBundleOutputPath & buildBundleCommand (HOME -> XDG_STATE_HOME -> XDG_RUNTIME_DIR, never /tmp)
   const ts = Date.UTC(2026, 4, 15, 10, 30, 5)
   const safePath = Model.buildBundleOutputPath("/home/alice/", ts)
   assert.match(safePath, /^\/home\/alice\/prana-bundle-\d{8}-\d{6}$/)
+  const stateFallback = Model.buildBundleOutputPath("", ts, "/home/alice/.local/state/", "/run/user/1000")
+  assert.match(stateFallback, /^\/home\/alice\/\.local\/state\/prana-bundle-\d{8}-\d{6}$/)
+  const runtimeFallback = Model.buildBundleOutputPath("relative/dir", ts, "/bad/../state", "/run/user/1000/")
+  assert.match(runtimeFallback, /^\/run\/user\/1000\/prana-bundle-\d{8}-\d{6}$/)
   for (const badHome of ["", "relative/dir", "/home/alice/../evil", "/home/a b", "/home/a;id"]) {
-    const fallbackPath = Model.buildBundleOutputPath(badHome, ts)
-    assert.match(fallbackPath, /^\/tmp\/prana-bundle-\d{8}-\d{6}$/)
+    assert.equal(Model.buildBundleOutputPath(badHome, ts), "")
   }
+  assert.equal(Model.buildBundleCommand("prana", ""), null)
   assert.deepEqual(
     Array.from(Model.buildBundleCommand("prana", "/home/alice/prana-bundle-20260515-103005")),
     ["prana", "bundle", "--out", "/home/alice/prana-bundle-20260515-103005", "--json"]

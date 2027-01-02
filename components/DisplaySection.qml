@@ -14,8 +14,10 @@ Column {
 
   property var displayData: null
   property bool acOnline: false
+  property string activeMode: ""
   property var pendingControls: ({})
   property bool hasCursor: false
+  property var moveGate: null
   property color foreground: Commons.Color.popups.text
   property color background: Commons.Color.popups.background
   property color accent: Commons.Color.accent
@@ -51,8 +53,8 @@ Column {
     { value: "battery", label: switchBatteryLabel }
   ]
 
-  // Visual highlight tracks current power source while both buttons remain clickable.
-  readonly property string activeSwitchHint: acOnline ? "ac" : "battery"
+  // Visual highlight tracks last switched mode or current power source while both buttons remain clickable.
+  readonly property string activeSwitchHint: activeMode !== "" ? activeMode : (acOnline ? "ac" : "battery")
 
   readonly property int primaryRefreshHz: {
     if (!primary) return 0
@@ -82,9 +84,7 @@ Column {
     return ""
   }
 
-  readonly property bool showVrrPill: !!(primary
-    && ((primary.vrrActive !== null && primary.vrrActive !== undefined)
-      || primary.vrrSupported === true))
+  readonly property bool showVrrPill: !!(primary && (primary.vrrSupported === true || primary.vrrActive === true))
   readonly property bool vrrActive: !!(primary && primary.vrrActive === true)
   readonly property string vrrRangeTooltip: {
     if (!primary) return ""
@@ -298,12 +298,17 @@ Column {
     value: root.activeSwitchHint
     busy: !!(root.pendingControls && root.pendingControls["display_switch"] === true)
     hasCursor: root.hasCursor
+    moveGate: root.moveGate
     foreground: root.foreground
     background: root.background
     accent: root.accent
     fontFamily: root.fontFamily
     fontSize: Style.font.bodySmall
-    onPicked: function(val) { root.switchModeRequested(val) }
+    onPicked: function(val) {
+      if (!(root.pendingControls && root.pendingControls["display_switch"] === true)) {
+        root.switchModeRequested(val)
+      }
+    }
     onChipHovered: root.rowHovered()
   }
 }

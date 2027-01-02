@@ -29,6 +29,7 @@ An optional compact **live bar metric pill** can sit beside the bar icon (`showB
 | `j` / `k` or `↑` / `↓` | Move focus across panel rows and sections |
 | `h` / `l` or `←` / `→` | Step/adjust the focused control (scene, TTL bucket, preset, toggle, keyboard light, charge threshold, display mode, Bluetooth codec, speaker mode, diagnostic card, or footer tool) |
 | `Enter` / `Space` | Activate focused button/control or expand/collapse focused diagnostic card |
+| `Shift+Enter` / `f` | Apply the Tier-1 Safe Fix on an expanded diagnostic row (when available) |
 | `1`–`4` | Quick-apply scene `1`–`4` (or power preset when no scenes are configured) |
 | `r` | Refresh hardware telemetry immediately |
 | `Tab` / `Shift+Tab` | Switch between Omarchy shell panels |
@@ -110,8 +111,8 @@ omarchy bar set markgroves.prana binary "$HOME/.local/bin/prana"
 
 ## Graceful Degradation Across `prana` Versions
 
-- **`prana v0.3.0+`:** Full capabilities — `prana-daemon` socket streaming, `explain` causal chains & Tier-1 Safe Fix, PipeWire audio health / Bluetooth codec rescue / custom presets, display Hz/VRR/HDR & AC/Battery switching, Markdown passport, and Security/History/Setup launchers.
-- **`prana v0.2.0`:** Automatically detected via `prana --version` and exit-2 subcommand checks. v0.3-only features (Safe Fix, Bluetooth/audio health/list, display strip, Passport, Security/History/Setup) hide or disable cleanly with a *"Requires Prana 0.3.0 or newer"* tooltip, while `status --json`, controls, scenes, legacy speaker toggles, `watch`, `bundle`, and `fw check` continue working seamlessly.
+- **`prana v0.3.0+`:** Full capabilities — `prana-daemon` socket streaming, scenes (`profile`) & timed leases, `explain` causal chains & Tier-1 Safe Fix (`fix --apply-safe`), PipeWire audio health / Bluetooth codec rescue / custom presets, display Hz/VRR/HDR & AC/Battery switching, Markdown passport, and Security/History/Setup launchers.
+- **`prana v0.2.0`:** Automatically detected via `prana --version` and exit-2 subcommand checks. Atomic `status --json` (with automatic v1 4-probe fallback), hardware controls (`ctl`), `audio status`/`audio set` (`music`/`dynamic`), `explain`, `bundle`, `fw check`, and `watch` (without `--daemon`) continue working seamlessly, while v0.3.0-only capabilities (`prana-daemon`, scenes/`profile`, timed leases, `fix --apply-safe`, `audio health`/`bt`/`list`/`off`/custom presets, `display`, `passport`, `security`, `history`, `setup`) are cleanly hidden or disabled with a *"Requires Prana 0.3.0 or newer"* tooltip.
 - **Legacy `prana v1` (pre-`status --json`):** Automatically falls back to the 4 read-only JSON probes (`doctor`, `ctl status`, `audio status`, `gpu clients`).
 - **Without `prana-daemon`:** Operates over direct CLI probes (refreshing every 5s only while the panel is open, or on your optional `refreshSeconds` interval) without surfacing daemon errors.
 
@@ -164,6 +165,12 @@ omarchy plugin validate .
 # Run local headless Quickshell layout & visual regression checks across preview states
 ./tests/headless-layout.sh
 
+# Preview-only run (skip live v0.3.0 / v0.2.0 checks) or pass explicit checkout / binaries
+./tests/headless-layout.sh --skip-live
+OMARCHY_PATH=/path/to/omarchy ./tests/headless-layout.sh \
+  --v3-bin /path/to/prana-0.3 \
+  --v2-bin /path/to/prana-0.2
+
 # Render individual bar/panel preview states without touching your running bar
 omarchy agent look plugin . --set previewState=healthy
 omarchy agent look plugin . --set previewState=dgpu-battery
@@ -172,6 +179,11 @@ omarchy agent look plugin . --set previewState=daemon-rich
 omarchy agent look plugin . --set previewState=triage-rich
 omarchy agent look plugin . --set previewState=desktop-igpu
 ```
+
+`tests/headless-layout.sh` options and environment variables:
+- `OMARCHY_PATH`: path to an Omarchy checkout containing `shell/Ui` and `shell/Commons` (auto-discovered from `~/.local/share/omarchy`, `~/omarchy`, `/usr/share/omarchy`, or the `omarchy` CLI on `PATH` when unset).
+- `--v3-bin PATH` (or `PRANA_V3_BIN`) / `--v2-bin PATH` (or `PRANA_V2_BIN`): override the `prana >= 0.3.0` and `prana 0.2.x` binaries for live smoke checks (defaults to probing `prana` on `PATH` and skipping versions not present).
+- `--skip-live`: run only the deterministic preview layout and RTL checks without invoking live `prana` binaries.
 
 ## Security
 

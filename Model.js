@@ -1812,6 +1812,9 @@ function parseFixReport(raw, exitCode) {
       }
     }
   }
+  if (!firstDetail && unknownIds.length > 0) {
+    firstDetail = sanitizePlainText("Unknown remediation ID: " + unknownIds.join(", "), 160)
+  }
 
   return {
     ok: data.ok === true,
@@ -1884,7 +1887,7 @@ function parseAudioBt(raw) {
       var p = rawProfiles[pi]
       if (!p || typeof p !== "object" || Array.isArray(p)) continue
       if (p.available === false) continue
-      if (typeof p.name === "string" && /^headset-head-unit/i.test(p.name)) continue
+      if (typeof p.name === "string" && /^(?:headset[-_]head[-_]unit|handsfree)/i.test(p.name)) continue
       var slug = normalizeBtCodec(typeof p.codec === "string" ? p.codec : "")
       if (slug) codecSet[slug] = true
     }
@@ -1954,12 +1957,16 @@ function parseAudioBtCodecReport(raw, exitCode) {
   var data = _asJsonObject(raw)
   if (
     !data ||
-    (typeof data.ok !== "boolean" && typeof data.applied !== "boolean" && typeof data.verified !== "boolean")
+    (typeof data.ok !== "boolean" && typeof data.applied !== "boolean" && typeof data.verified !== "boolean" && typeof data.dry_run !== "boolean")
   ) {
     return null
   }
+  var exitOk = (exitCode === undefined || exitCode === null || exitCode === 0)
+  var ok = typeof data.ok === "boolean"
+    ? data.ok === true
+    : (data.dry_run === true ? exitOk : (data.verified === true && exitOk))
   return {
-    ok: typeof data.ok === "boolean" ? data.ok === true : (data.applied === true || data.verified === true),
+    ok: ok,
     verified: data.verified === true,
     applied: data.applied === true,
     dryRun: data.dry_run === true,
@@ -2059,7 +2066,7 @@ function parseDisplayStatus(raw) {
       var connObj = {
         portName: portName,
         status: sanitizePlainText(c.status || "", 24),
-        enabled: c.enabled === true,
+        enabled: c.enabled === "enabled" || c.enabled === true,
         isInternal: isInternal,
         gpuDriver: sanitizePlainText(c.gpu_driver || "", 32),
         gpuIsDgpu: c.gpu_is_dgpu === true,
@@ -2283,7 +2290,12 @@ function parseBundleReport(raw, exitCode) {
     issueCount: nonNegInt(data.issue_count),
     chainCount: nonNegInt(data.chain_count),
     remediationCount: nonNegInt(data.remediation_count),
-    redactionPolicy: sanitizePlainText(data.redaction_policy || "", 80),
+    redactionPolicy: sanitizePlainText(
+      data.redaction && typeof data.redaction === "object" && typeof data.redaction.policy === "string"
+        ? data.redaction.policy
+        : (data.redaction_policy || ""),
+      80
+    ),
     code: "",
     message: sanitizePlainText(data.message || "", 140)
   }
@@ -2388,9 +2400,17 @@ function _pad2(n) {
   return n < 10 ? "0" + String(n) : String(n)
 }
 
-function buildBundleOutputPath(homeDir, nowMs) {
-  var base = _cleanAbsoluteBaseDir(homeDir)
-  if (!base || /[\s;&|`$"'\\]/.test(base)) base = "/tmp"
+function _validBundleBaseDir(dir) {
+  var base = _cleanAbsoluteBaseDir(dir)
+  if (!base || /[\s;&|`$"'\\]/.test(base)) return ""
+  return base
+}
+
+function buildBundleOutputPath(homeDir, nowMs, xdgStateHome, xdgRuntimeDir) {
+  var base = _validBundleBaseDir(homeDir)
+    || _validBundleBaseDir(xdgStateHome)
+    || _validBundleBaseDir(xdgRuntimeDir)
+  if (!base) return ""
   var ts = typeof nowMs === "number" && isFinite(nowMs) ? nowMs : Date.now()
   var d = new Date(ts)
   var stamp = String(d.getFullYear()) +

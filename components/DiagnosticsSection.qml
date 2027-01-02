@@ -16,10 +16,12 @@ Column {
   property var findings: []
   property var explainData: null
   property bool explainLoading: false
+  property bool explainSupported: true
   property bool fixSupported: true
   property var pendingControls: ({})
   property bool hasCursor: false
   property int cursorIndex: 0
+  property var moveGate: null
   property color foreground: Commons.Color.popups.text
   property color background: Commons.Color.popups.background
   property color accent: Commons.Color.accent
@@ -41,16 +43,33 @@ Column {
   property string expandTooltip: "Show details"
   property string collapseTooltip: "Hide details"
   property string humanGatedTooltip: "Manual root command required \u2014 not executed from panel"
+  property string safeFixShortcutHint: ""
 
   signal expandToggled(string itemKey, bool expanded)
   signal safeFixRequested(string remediationId)
   signal rowHovered(int index)
+  signal activeItemChanged(Item item)
 
   property var expandedKeys: ({})
   property bool defaultExpandAll: false
 
+  onHasCursorChanged: {
+    if (hasCursor && itemCount === 0) activeItemChanged(root)
+  }
+
   function _isList(value) {
     return !!(value && typeof value.length === "number" && typeof value !== "string")
+  }
+
+  function _itemCanExpand(item) {
+    if (!item) return false
+    if (root.explainSupported && root.explainData === null) return true
+    if (item.summary && String(item.summary) !== "") return true
+    if (item.detail && String(item.detail) !== "") return true
+    if (item.hint && String(item.hint) !== "") return true
+    if (_isList(item.evidence) && item.evidence.length > 0) return true
+    if (_isList(item.remediations) && item.remediations.length > 0) return true
+    return false
   }
 
   function isExpanded(key) {
@@ -80,7 +99,24 @@ Column {
   function toggleItemAt(idx) {
     if (idx < 0 || idx >= displayItems.length) return
     var item = displayItems[idx]
-    if (item && item.key) toggleItem(String(item.key))
+    if (item && item.key && _itemCanExpand(item)) toggleItem(String(item.key))
+  }
+
+  function firstSafeFixIdAt(idx) {
+    if (idx < 0 || idx >= displayItems.length) return ""
+    var item = displayItems[idx]
+    if (!item || !item.key || !isExpanded(String(item.key)) || !root.fixSupported) return ""
+    if (!_isList(item.remediations)) return ""
+    for (var i = 0; i < item.remediations.length; i++) {
+      var rem = item.remediations[i]
+      if (!rem) continue
+      var tier = rem.tier ? String(rem.tier) : ""
+      var remId = rem.id ? String(rem.id) : ""
+      if (tier === "autonomous_safe" && rem.canApplySafe === true && remId !== "" && !_isFixPending(remId)) {
+        return remId
+      }
+    }
+    return ""
   }
 
   function _evidenceLine(entry) {
@@ -117,8 +153,8 @@ Column {
       for (var ci = 0; ci < explainData.chains.length; ci++) {
         var chain = explainData.chains[ci]
         if (!chain) continue
-        var cid = chain.id ? String(chain.id) : String(ci)
-        var matched = findingsById[cid] || null
+        var cid = chain.id ? String(chain.id) : ""
+        var matched = cid !== "" ? (findingsById[cid] || null) : null
         if (matched) matchedIds[cid] = true
 
         var chainSummary = chain.summary ? String(chain.summary) : ""
@@ -142,11 +178,11 @@ Column {
               : (matched && matched.severity === "fail" ? "fail" : "warn"))
 
         out.push({
-          key: "chain:" + cid,
+          key: cid !== "" ? ("id:" + cid) : ("chain:" + ci),
           kind: "chain",
           id: cid,
           severity: sev,
-          title: chain.title ? String(chain.title) : (matched && matched.title ? String(matched.title) : cid),
+          title: chain.title ? String(chain.title) : (matched && matched.title ? String(matched.title) : (cid !== "" ? cid : String(ci))),
           confidencePct: confPct,
           summary: chainSummary,
           detail: mergedDetail,
@@ -165,7 +201,7 @@ Column {
         var fid = f.id ? String(f.id) : ""
         if (fid !== "" && matchedIds[fid] === true) continue
         out.push({
-          key: "finding:" + (fid !== "" ? fid : String(idx)),
+          key: fid !== "" ? ("id:" + fid) : ("finding:" + idx),
           kind: "finding",
           id: fid,
           severity: f.severity === "fail" ? "fail" : "warn",
@@ -230,18 +266,20 @@ Column {
         || itemHint !== ""
         || itemEvidence.length > 0
         || itemRemediations.length > 0
+      readonly property bool canExpand: card.hasBodyContent || (root.explainSupported && root.explainData === null)
+      onCursorHereChanged: if (cursorHere) root.activeItemChanged(card)
 
       width: root.width
       implicitHeight: cardCol.implicitHeight
       radius: Style.cornerRadius
       color: cursorHere
         ? Style.hoverFillFor(root.foreground, root.accent)
-        : (expanded
+        : (expanded && hasBodyContent
             ? Util.alpha(sevColor, 0.08)
             : Style.normalFillFor(root.foreground, root.accent))
       borderSpec: cursorHere
         ? Border.controlSpec("hover-cursor", root.foreground, root.accent)
-        : (expanded
+        : (expanded && hasBodyContent
             ? Border.flat(Util.alpha(sevColor, 0.42), 1)
             : Border.controlSpec("normal", root.foreground, root.accent))
 
@@ -334,6 +372,7 @@ Column {
 
             // RTL-aware expand/collapse chevron
             PlainText {
+              visible: card.canExpand
               text: card.expanded
                 ? (Model.ICON_CHEVRON_DOWN || "\u{F0140}")
                 : (Commons.I18n.rightToLeft
@@ -350,13 +389,19 @@ Column {
             id: headerMouse
             anchors.fill: parent
             hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onEntered: root.rowHovered(card.index)
-            onClicked: root.toggleItem(card.itemKey)
+            cursorShape: card.canExpand ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onPositionChanged: function(mouse) {
+              if (!root.moveGate || root.moveGate.moved(headerMouse, mouse)) {
+                root.rowHovered(card.index)
+              }
+            }
+            onClicked: {
+              if (card.canExpand) root.toggleItem(card.itemKey)
+            }
           }
 
           PanelToolTip {
-            visible: headerMouse.containsMouse && (card.expanded ? root.collapseTooltip : root.expandTooltip) !== ""
+            visible: card.canExpand && headerMouse.containsMouse && (card.expanded ? root.collapseTooltip : root.expandTooltip) !== ""
             text: Model.sanitizePlainText(card.expanded ? root.collapseTooltip : root.expandTooltip, 160)
             fontFamily: root.fontFamily
           }
@@ -517,7 +562,8 @@ Column {
                       horizontalPadding: Style.spacing.sm
                       verticalPadding: Style.space(4)
                       tooltipText: Model.sanitizePlainText(
-                        remItem.remTitle !== "" ? remItem.remTitle : root.safeFixLabel,
+                        (remItem.remTitle !== "" ? remItem.remTitle : root.safeFixLabel)
+                          + (root.safeFixShortcutHint !== "" ? (" (" + root.safeFixShortcutHint + ")") : ""),
                         160
                       )
 

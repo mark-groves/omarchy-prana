@@ -724,8 +724,34 @@ test("Phase 3 QML components, ConfirmDialog gating, Util.notify sanitization, Ti
   assert.equal(/\bonClicked\s*:/.test(gatedSlice), false, "human_gated card must never attach onClicked")
   assert.equal(/\bsafeFixRequested\s*\(/.test(gatedSlice), false, "human_gated card must never emit safeFixRequested")
   assert.match(gatedSlice, /\bacceptedButtons\s*:\s*Qt\.NoButton\b/, "human_gated hover overlay must disable click buttons")
+  // Verify stable expansion keys and keyboard Safe Fix helper in DiagnosticsSection.qml.
+  assert.match(diagCode, /["']id:["']\s*\+\s*cid/, "DiagnosticsSection.qml must use stable id: keys for chains")
+  assert.match(diagCode, /["']id:["']\s*\+\s*fid/, "DiagnosticsSection.qml must use stable id: keys for findings")
+  assert.match(diagCode, /\bfunction\s+firstSafeFixIdAt\s*\(/, "DiagnosticsSection.qml must expose firstSafeFixIdAt")
 
-  // 5. Service.qml must expose all Phase 3 action methods and contain zero shell -c invocations.
+  // Verify DisplaySection.qml does not show VRR pill on non-VRR monitors.
+  const dispFile = byRel.get("components/DisplaySection.qml")
+  const dispCode = stripComments(dispFile.content)
+  assert.match(
+    dispCode,
+    /\bshowVrrPill\s*:\s*!!\(\s*primary\s*&&\s*\(\s*primary\.vrrSupported\s*===\s*true\s*\|\|\s*primary\.vrrActive\s*===\s*true\s*\)\s*\)/,
+    "DisplaySection.qml must gate showVrrPill on vrrSupported || vrrActive"
+  )
+
+  // Verify ConfirmDialog blocks wheel scrolling in Panel.qml and Phase 3 components receive moveGate.
+  const panelCode = stripComments(panelFile.content)
+  assert.match(
+    panelCode,
+    /\benabled\s*:\s*!panelRoot\.confirmAudioRestartOpen\b/,
+    "Panel.qml must disable WheelScroll while ConfirmDialog is open"
+  )
+  for (const rel of phase3Components) {
+    const compCode = stripComments(byRel.get(rel).content)
+    assert.match(compCode, /\bproperty\s+var\s+moveGate\s*:/, `${rel} must accept moveGate`)
+  }
+
+  // 5. Service.qml must expose all Phase 3 action methods, pipe wl-copy over stdin,
+  //    track explainSupported/activeDisplayMode, and contain zero shell -c invocations.
   const serviceFile = byRel.get("Service.qml")
   assert.ok(serviceFile, "Service.qml must exist")
   const serviceCode = stripComments(serviceFile.content)
@@ -746,6 +772,15 @@ test("Phase 3 QML components, ConfirmDialog gating, Util.notify sanitization, Ti
       `Service.qml missing Phase 3 method '${methodName}'`
     )
   }
+  assert.match(serviceCode, /\bid\s*:\s*clipProc\b/, "Service.qml must pipe wl-copy via dedicated clipProc Process")
+  assert.match(serviceCode, /\bstdinEnabled\b/, "Service.qml clipProc must write passport text over stdin")
+  assert.equal(
+    /wl-copy["']\s*,\s*["']--["']/.test(serviceCode),
+    false,
+    "Service.qml must not pass passport text as wl-copy argv (use stdin to avoid E2BIG and /proc/cmdline exposure)"
+  )
+  assert.match(serviceCode, /\bproperty\s+bool\s+explainSupported\s*:/, "Service.qml must track explainSupported")
+  assert.match(serviceCode, /\bproperty\s+string\s+activeDisplayMode\s*:/, "Service.qml must track activeDisplayMode")
   assert.equal(
     /["'](?:\/(?:usr\/)?bin\/)?(?:ba)?sh["']\s*,\s*["']-c["']|\b(?:ba)?sh\s+-c\b/.test(serviceCode),
     false,
@@ -820,7 +855,7 @@ test("Service.qml and Panel.qml uphold multi-kind IPC, process safety, and Keybo
       `Service.qml Process block #${i + 1} must guard async callbacks with activeRunId`
     )
   }
-  for (const wd of ["statusWatchdogTimer", "doctorWatchdogTimer", "ctlWatchdogTimer", "audioWatchdogTimer", "gpuWatchdogTimer", "profileListWatchdogTimer", "mutationWatchdogTimer", "readOnlyWatchdogTimer"]) {
+  for (const wd of ["statusWatchdogTimer", "doctorWatchdogTimer", "ctlWatchdogTimer", "audioWatchdogTimer", "gpuWatchdogTimer", "profileListWatchdogTimer", "mutationWatchdogTimer", "readOnlyWatchdogTimer", "textCmdWatchdogTimer", "clipWatchdogTimer"]) {
     assert.match(serviceCode, new RegExp(`\\bid\\s*:\\s*${wd}\\b`), `Service.qml missing watchdog ${wd}`)
   }
   assert.match(serviceCode, /\bTimer\s*\{/, "Service.qml must include watchdog Timer(s)")

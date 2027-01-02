@@ -134,6 +134,9 @@ Panel {
   readonly property bool supportsV3: isPreview
     ? (previewData && previewData.supportsV3 !== undefined ? !!previewData.supportsV3 : true)
     : (svc ? !!svc.supportsV3 : true)
+  readonly property bool explainSupported: isPreview
+    ? true
+    : (svc ? (svc.explainSupported !== false) : true)
   readonly property bool fixSupported: isPreview
     ? supportsV3
     : (svc ? !!svc.fixSupported : true)
@@ -155,6 +158,14 @@ Panel {
   readonly property var displayData: isPreview
     ? (previewData ? (previewData.displayStatus || null) : null)
     : (svc ? svc.displayData : null)
+  readonly property string activeDisplayMode: {
+    if (isPreview) {
+      if (previewData && previewData.activeDisplayMode) return String(previewData.activeDisplayMode)
+      return doctorData && doctorData.acOnline ? "ac" : "battery"
+    }
+    if (svc && svc.activeDisplayMode) return String(svc.activeDisplayMode)
+    return doctorData && doctorData.acOnline ? "ac" : "battery"
+  }
   readonly property string lastBundlePath: isPreview
     ? (previewData && previewData.lastBundlePath ? String(previewData.lastBundlePath) : "")
     : (svc && svc.lastBundlePath ? String(svc.lastBundlePath) : "")
@@ -274,6 +285,24 @@ Panel {
     return String(optimistic("audio_mode", baseMode))
   }
 
+  readonly property bool audioBtHasSelectableCodecs: {
+    if (!audioBtData || !audioBtData.devices || typeof audioBtData.devices.length !== "number" || audioBtData.devices.length === 0) {
+      return false
+    }
+    var primaryDev = null
+    for (var i = 0; i < audioBtData.devices.length; i++) {
+      if (audioBtData.devices[i] && audioBtData.devices[i].hfpStuckWarning === true) {
+        primaryDev = audioBtData.devices[i]
+        break
+      }
+    }
+    if (!primaryDev) primaryDev = audioBtData.devices[0] || null
+    if (!primaryDev || !primaryDev.availableCodecOptions || typeof primaryDev.availableCodecOptions.length !== "number") {
+      return false
+    }
+    return primaryDev.availableCodecOptions.length > 0
+  }
+
   readonly property bool hasAudioSection: {
     if (!hasData) return false
     var btStuck = !!(audioBtData && audioBtData.hasStuckDevice)
@@ -282,10 +311,9 @@ Panel {
       && (audioHealthData.dummyOutputActive === true
         || Number(audioHealthData.totalXruns || 0) > 0
         || Number(audioHealthData.totalErrors || 0) > 0))
-    var hasBt = !!(audioBtData && audioBtData.devices && typeof audioBtData.devices.length === "number" && audioBtData.devices.length > 0)
     var hasListPresets = !!(audioListData && audioListData.presets && typeof audioListData.presets.length === "number" && audioListData.presets.length > 0)
     var hasLegacySpeakers = !!(audioData && audioData.ready && audioData.availableModes && typeof audioData.availableModes.length === "number" && audioData.availableModes.length > 0)
-    return btStuck || healthWarn || hasBt || hasListPresets || hasLegacySpeakers
+    return btStuck || healthWarn || audioBtHasSelectableCodecs || hasListPresets || hasLegacySpeakers
   }
 
   readonly property bool hasDisplaySection: hasData && !!(displayData && (displayData.primary || displayData.anyDgpuWired))
@@ -801,7 +829,7 @@ Panel {
   }
 
   function requestSpeakerMode(mode, requiresRestart) {
-    if (!mode) return
+    if (!mode || mode === effectiveAudioMode || isPending("audio_mode")) return
     if (requiresRestart) {
       pendingRestartAudioMode = String(mode)
       return
@@ -930,6 +958,19 @@ Panel {
     if (sceneCursorIndex > maxIdx) sceneCursorIndex = maxIdx
   }
 
+  function clampDiagCursor() {
+    var count = diagnosticsSectionItem
+      ? diagnosticsSectionItem.itemCount
+      : Math.max(
+          findings && typeof findings.length === "number" ? findings.length : 0,
+          explainData && explainData.chains && typeof explainData.chains.length === "number" ? explainData.chains.length : 0
+        )
+    var maxIdx = Math.max(0, count - 1)
+    if (diagCursorIndex > maxIdx) diagCursorIndex = maxIdx
+  }
+  onFindingsChanged: clampDiagCursor()
+  onExplainDataChanged: clampDiagCursor()
+
   function findLeaseByRowKey(rowKey) {
     if (!rowKey || rowKey.indexOf("lease:") !== 0) return null
     var idStr = rowKey.slice(6)
@@ -983,7 +1024,7 @@ Panel {
       if ((audioBtData && audioBtData.hasStuckDevice) || (audioHealthData && Number(audioHealthData.btHfpStuckCount || 0) > 0)) {
         rows.push("audioRescue")
       }
-      if (audioBtData && audioBtData.devices && typeof audioBtData.devices.length === "number" && audioBtData.devices.length > 0) {
+      if (audioBtHasSelectableCodecs) {
         rows.push("audioBt")
       }
       if (audioOptions.length > 0) rows.push("audio")
@@ -1110,12 +1151,15 @@ Panel {
       }
       break
     case "display":
-      if (hasDisplaySection && displayData && displayData.hyprlandAvailable) {
-        applyDisplaySwitch(forward ? "battery" : "ac")
+      if (hasDisplaySection && displayData && displayData.hyprlandAvailable && !isPending("display_switch")) {
+        var targetDisplayMode = forward ? "battery" : "ac"
+        if (targetDisplayMode !== activeDisplayMode) {
+          applyDisplaySwitch(targetDisplayMode)
+        }
       }
       break
     case "audioBt":
-      if (audioSectionItem && audioSectionItem.primaryBtDevice) {
+      if (!isPending("bt_codec") && audioSectionItem && audioSectionItem.primaryBtDevice) {
         var dev = audioSectionItem.primaryBtDevice
         var codecs = dev.availableCodecs
         if (codecs && typeof codecs.length === "number" && codecs.length > 0) {
@@ -1125,19 +1169,23 @@ Panel {
             if (String(codecs[c]) === activeCodec) { ci = c; break }
           }
           var nextCi = Math.max(0, Math.min(codecs.length - 1, (ci < 0 ? 0 : ci) + dx))
-          applyBtCodec(String(codecs[nextCi]), Number(dev.deviceId || 0))
+          if (nextCi !== ci) {
+            applyBtCodec(String(codecs[nextCi]), Number(dev.deviceId || 0))
+          }
         }
       }
       break
     case "audio":
-      if (audioOptions.length > 0) {
+      if (!isPending("audio_mode") && audioOptions.length > 0) {
         var ai = -1
         for (var j = 0; j < audioOptions.length; j++) {
           if (audioOptions[j].value === effectiveAudioMode) { ai = j; break }
         }
         var nextAi = Math.max(0, Math.min(audioOptions.length - 1, (ai < 0 ? 0 : ai) + dx))
-        var restartNeeded = audioSectionItem ? !audioSectionItem.restartFree : false
-        requestSpeakerMode(audioOptions[nextAi].value, restartNeeded)
+        if (nextAi !== ai) {
+          var restartNeeded = audioSectionItem ? !audioSectionItem.restartFree : false
+          requestSpeakerMode(audioOptions[nextAi].value, restartNeeded)
+        }
       }
       break
     case "diagnostics":
@@ -1162,7 +1210,8 @@ Panel {
     }
   }
 
-  function activateCursor() {
+  function activateCursor(modifiers) {
+    var mods = modifiers !== undefined ? modifiers : 0
     switch (cursorRow) {
     case "refresh":
       refreshNow()
@@ -1221,15 +1270,17 @@ Panel {
       }
       break
     case "display":
-      if (hasDisplaySection && displayData && displayData.hyprlandAvailable) {
-        applyDisplaySwitch(doctorData && doctorData.acOnline ? "battery" : "ac")
+      if (hasDisplaySection && displayData && displayData.hyprlandAvailable && !isPending("display_switch")) {
+        applyDisplaySwitch(activeDisplayMode === "ac" ? "battery" : "ac")
       }
       break
     case "audioRescue":
-      rescueBluetooth(audioSectionItem ? audioSectionItem.primaryBtDeviceId : 0)
+      if (!isPending("bt_codec")) {
+        rescueBluetooth(audioSectionItem ? audioSectionItem.primaryBtDeviceId : 0)
+      }
       break
     case "audioBt":
-      if (audioSectionItem && audioSectionItem.primaryBtDevice) {
+      if (!isPending("bt_codec") && audioSectionItem && audioSectionItem.primaryBtDevice) {
         var btDev = audioSectionItem.primaryBtDevice
         var btCodecs = btDev.availableCodecs
         if (btCodecs && typeof btCodecs.length === "number" && btCodecs.length > 0) {
@@ -1238,12 +1289,13 @@ Panel {
           for (var bc = 0; bc < btCodecs.length; bc++) {
             if (String(btCodecs[bc]) === curCodec) { bci = bc; break }
           }
+          if (btCodecs.length <= 1 && bci === 0) break
           applyBtCodec(String(btCodecs[(bci + 1) % btCodecs.length]), Number(btDev.deviceId || 0))
         }
       }
       break
     case "audio":
-      if (audioOptions.length > 0) {
+      if (!isPending("audio_mode") && audioOptions.length > 1) {
         var ai = -1
         for (var j = 0; j < audioOptions.length; j++) {
           if (audioOptions[j].value === effectiveAudioMode) { ai = j; break }
@@ -1255,6 +1307,13 @@ Panel {
     case "diagnostics":
       if (diagnosticsSectionItem && diagnosticsSectionItem.itemCount > 0) {
         var clampedDiag = Math.max(0, Math.min(diagnosticsSectionItem.itemCount - 1, diagCursorIndex))
+        if (mods & Qt.ShiftModifier) {
+          var safeId = diagnosticsSectionItem.firstSafeFixIdAt(clampedDiag)
+          if (safeId !== "") {
+            applySafeFix(safeId)
+            break
+          }
+        }
         diagnosticsSectionItem.toggleItemAt(clampedDiag)
       }
       break
@@ -1477,6 +1536,12 @@ Panel {
           panelRoot.pendingRestartAudioMode = ""
           panelRoot.applyAudioMode(targetMode)
         }
+
+        WheelHandler {
+          enabled: panelRoot.confirmAudioRestartOpen
+          acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+          onWheel: function(event) { event.accepted = true }
+        }
       }
 
       onMoveRequested: function(dx, dy) {
@@ -1488,15 +1553,23 @@ Panel {
         if (dy !== 0) panelRoot.moveCursor(dy)
         else if (dx !== 0) panelRoot.adjustCursor(dx)
       }
-      onActivateRequested: {
-        if (panelRoot.cursorActive) panelRoot.activateCursor()
+      onActivateRequested: function(modifiers) {
+        if (panelRoot.cursorActive) panelRoot.activateCursor(modifiers)
       }
       onCloseRequested: panelRoot.close()
       onTabRequested: function(direction) { panelRoot.switchPanel(direction) }
       onTextKey: function(t, modifiers) {
         if (modifiers & (Qt.AltModifier | Qt.ControlModifier | Qt.MetaModifier)) return
         if (t === "r" || t === "R") panelRoot.refreshNow()
-        else if (t === "1" || t === "2" || t === "3" || t === "4") {
+        else if ((t === "f" || t === "F")
+          && panelRoot.cursorActive
+          && panelRoot.cursorRow === "diagnostics"
+          && panelRoot.diagnosticsSectionItem
+          && panelRoot.diagnosticsSectionItem.itemCount > 0) {
+          var clampedIdx = Math.max(0, Math.min(panelRoot.diagnosticsSectionItem.itemCount - 1, panelRoot.diagCursorIndex))
+          var safeFixId = panelRoot.diagnosticsSectionItem.firstSafeFixIdAt(clampedIdx)
+          if (safeFixId !== "") panelRoot.applySafeFix(safeFixId)
+        } else if (t === "1" || t === "2" || t === "3" || t === "4") {
           panelRoot.handleQuickDigit(parseInt(t, 10))
         }
       }
@@ -1509,6 +1582,7 @@ Panel {
       WheelScroll {
         flickable: panelFlick
         gate: moveGate
+        enabled: !panelRoot.confirmAudioRestartOpen
       }
 
       Flickable {
@@ -1519,7 +1593,7 @@ Panel {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         flickableDirection: Flickable.VerticalFlick
-        interactive: contentHeight > height
+        interactive: contentHeight > height && !panelRoot.confirmAudioRestartOpen
         ScrollBar.vertical: ScrollBar {
           policy: panelFlick.interactive ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
         }
@@ -2548,6 +2622,7 @@ Panel {
                     WheelScroll {
                       flickable: panelFlick
                       gate: moveGate
+                      enabled: !panelRoot.confirmAudioRestartOpen
                     }
                   }
                 }
@@ -2661,6 +2736,7 @@ Panel {
                     WheelScroll {
                       flickable: panelFlick
                       gate: moveGate
+                      enabled: !panelRoot.confirmAudioRestartOpen
                     }
                   }
                 }
@@ -2774,6 +2850,7 @@ Panel {
                     WheelScroll {
                       flickable: panelFlick
                       gate: moveGate
+                      enabled: !panelRoot.confirmAudioRestartOpen
                     }
                   }
                 }
@@ -2855,8 +2932,10 @@ Panel {
               width: parent.width
               displayData: panelRoot.displayData
               acOnline: !!(panelRoot.doctorData && panelRoot.doctorData.acOnline)
+              activeMode: panelRoot.activeDisplayMode
               pendingControls: panelRoot.pendingControls
               hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "display"
+              moveGate: moveGate
               foreground: panelRoot.foreground
               background: panelRoot.background
               accent: panelRoot.accent
@@ -2928,7 +3007,22 @@ Panel {
               rescueGenericSubtitle: strings.t("audio.rescueGenericSubtitle")
               rescueButtonLabel: strings.t("audio.rescueButton")
               dummyOutputWarning: strings.t("audio.dummyOutputWarning")
-              xrunsWarningTemplate: strings.t("audio.xrunsWarning")
+              xrunsWarningText: {
+                var xruns = panelRoot.audioHealthData
+                  ? Math.max(0, Math.round(Number(panelRoot.audioHealthData.totalXruns || 0)))
+                  : 0
+                return xruns > 0
+                  ? strings.tn("audio.xrunsWarning", xruns).arg(Commons.I18n.formatNumber(xruns))
+                  : ""
+              }
+              errorsWarningText: {
+                var errs = panelRoot.audioHealthData
+                  ? Math.max(0, Math.round(Number(panelRoot.audioHealthData.totalErrors || 0)))
+                  : 0
+                return errs > 0
+                  ? strings.tn("audio.errorsWarning", errs).arg(Commons.I18n.formatNumber(errs))
+                  : ""
+              }
               clockInfoTemplate: strings.t("audio.clockInfo")
               btHeaderLabel: strings.t("audio.btHeader")
               btStuckBadge: strings.t("audio.btStuckBadge")
@@ -2937,7 +3031,7 @@ Panel {
               modeMusicLabel: strings.t("audio.music")
               modeDynamicLabel: strings.t("audio.dynamic")
               modeOffLabel: strings.t("audio.off")
-              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(audioSectionWrap)
+              onActiveItemChanged: function(item) { panelRoot.ensureCursorVisible(item) }
               onRescueRequested: function(devId) { panelRoot.rescueBluetooth(devId) }
               onBtCodecRequested: function(codec, devId) { panelRoot.applyBtCodec(codec, devId) }
               onSpeakerModeRequested: function(mode, requiresRestart) {
@@ -3128,11 +3222,13 @@ Panel {
               findings: panelRoot.findings
               explainData: panelRoot.explainData
               explainLoading: panelRoot.explainLoading
+              explainSupported: panelRoot.explainSupported
               fixSupported: panelRoot.fixSupported
               pendingControls: panelRoot.pendingControls
               defaultExpandAll: panelRoot.previewExpandDiagnostics
               hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "diagnostics"
               cursorIndex: panelRoot.diagCursorIndex
+              moveGate: moveGate
               foreground: panelRoot.foreground
               background: panelRoot.background
               accent: panelRoot.accent
@@ -3152,13 +3248,18 @@ Panel {
               expandTooltip: strings.t("diag.expandTooltip")
               collapseTooltip: strings.t("diag.collapseTooltip")
               humanGatedTooltip: strings.t("diag.humanGatedTooltip")
-              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(diagSectionWrap)
+              safeFixShortcutHint: strings.t("diag.safeFixShortcutHint")
+              onItemCountChanged: {
+                var maxIdx = Math.max(0, itemCount - 1)
+                if (panelRoot.diagCursorIndex > maxIdx) panelRoot.diagCursorIndex = maxIdx
+              }
+              onActiveItemChanged: function(item) { panelRoot.ensureCursorVisible(item) }
               onRowHovered: function(idx) {
                 panelRoot.diagCursorIndex = idx
                 panelRoot.setCursor("diagnostics")
               }
               onExpandToggled: function(itemKey, expanded) {
-                if (expanded && !panelRoot.isPreview && panelRoot.svc && !panelRoot.svc.explainLoaded) {
+                if (expanded && !panelRoot.isPreview && panelRoot.svc && panelRoot.explainSupported && !panelRoot.svc.explainLoaded) {
                   panelRoot.svc.refreshExplain(false)
                 }
               }
@@ -3195,6 +3296,7 @@ Panel {
               lastBundlePath: panelRoot.lastBundlePath
               hasCursor: panelRoot.cursorActive && panelRoot.cursorRow === "footer"
               cursorIndex: panelRoot.footerCursorIndex
+              moveGate: moveGate
               foreground: panelRoot.foreground
               background: panelRoot.background
               accent: panelRoot.accent
@@ -3217,7 +3319,7 @@ Panel {
               setupTooltip: strings.t("footer.setupTooltip")
               requiresV3Tooltip: strings.t("footer.requiresV3")
               bundleSavedTemplate: strings.t("footer.bundleSaved")
-              onHasCursorChanged: if (hasCursor) panelRoot.ensureCursorVisible(footerSectionWrap)
+              onActiveItemChanged: function(item) { panelRoot.ensureCursorVisible(item) }
               onActionHovered: function(idx) {
                 panelRoot.footerCursorIndex = idx
                 panelRoot.setCursor("footer")

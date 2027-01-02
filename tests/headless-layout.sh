@@ -8,10 +8,12 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
 
-OMARCHY_PATH="${OMARCHY_PATH:-/home/grovr/omarchy}"
+OMARCHY_PATH="${OMARCHY_PATH:-}"
 OUT_DIR="${PRANA_LAYOUT_OUT_DIR:-}"
-V3_BIN="/home/grovr/.t3/worktrees/prana/feat-status-dgpu-client-980a5ba6b5d55afb/prana"
-V2_BIN="/usr/local/bin/prana"
+V3_BIN="${PRANA_V3_BIN:-}"
+V2_BIN="${PRANA_V2_BIN:-}"
+V3_BIN_EXPLICIT=0
+V2_BIN_EXPLICIT=0
 SKIP_LIVE=0
 
 usage() {
@@ -20,11 +22,102 @@ Usage: tests/headless-layout.sh [--out-dir DIR] [--v3-bin PATH] [--v2-bin PATH] 
 
 Options:
   --out-dir DIR   Directory to write PNG screenshots (default: $PRANA_LAYOUT_OUT_DIR or mktemp /tmp/prana-headless-layout.XXXXXX)
-  --v3-bin PATH   Path to prana v0.3.0 binary for live smoke check (auto-skipped if not executable)
-  --v2-bin PATH   Path to prana v0.2.0 binary for live compat smoke check (auto-skipped if not executable)
+  --v3-bin PATH   Path to prana >= 0.3.0 binary for live smoke check (env: PRANA_V3_BIN; auto-detected from PATH if >= 0.3.0)
+  --v2-bin PATH   Path to prana 0.2.x binary for live compat smoke check (env: PRANA_V2_BIN; auto-detected from PATH if 0.2.x, else skipped)
   --skip-live     Skip live v0.3.0 and v0.2.0 service smoke checks
   -h, --help      Show this help
+
+Environment:
+  OMARCHY_PATH    Path to Omarchy checkout containing shell/Ui and shell/Commons (auto-discovered if unset)
 EOF
+}
+
+is_valid_omarchy_checkout() {
+  local dir="$1"
+  [[ -n $dir && -d "$dir/shell/Ui" && -d "$dir/shell/Commons" ]]
+}
+
+discover_omarchy_path() {
+  if [[ -n $OMARCHY_PATH ]]; then
+    if is_valid_omarchy_checkout "$OMARCHY_PATH"; then
+      OMARCHY_PATH=$(cd -- "$OMARCHY_PATH" && pwd -P)
+      return 0
+    fi
+    echo "error: OMARCHY_PATH does not look like an Omarchy checkout (missing shell/Ui or shell/Commons): $OMARCHY_PATH" >&2
+    exit 1
+  fi
+
+  local -a candidates=()
+  if [[ -n ${HOME:-} ]]; then
+    candidates+=("$HOME/.local/share/omarchy" "$HOME/omarchy")
+  fi
+  candidates+=("/usr/share/omarchy")
+
+  local omarchy_cli=""
+  if omarchy_cli=$(command -v omarchy 2>/dev/null) && [[ -n $omarchy_cli ]]; then
+    candidates+=("$(dirname -- "$(dirname -- "$omarchy_cli")")")
+    local resolved_cli=""
+    if resolved_cli=$(readlink -f -- "$omarchy_cli" 2>/dev/null) && [[ -n $resolved_cli && $resolved_cli != "$omarchy_cli" ]]; then
+      candidates+=("$(dirname -- "$(dirname -- "$resolved_cli")")")
+    fi
+  fi
+
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if is_valid_omarchy_checkout "$candidate"; then
+      OMARCHY_PATH=$(cd -- "$candidate" && pwd -P)
+      return 0
+    fi
+  done
+
+  echo "error: could not find an Omarchy checkout containing shell/Ui and shell/Commons; set OMARCHY_PATH=/path/to/omarchy" >&2
+  exit 1
+}
+
+resolve_bin_path() {
+  local spec="$1"
+  [[ -n $spec ]] || return 0
+  if [[ $spec == */* ]]; then
+    printf '%s\n' "$spec"
+  else
+    command -v "$spec" 2>/dev/null || printf '%s\n' "$spec"
+  fi
+}
+
+detect_prana_version() {
+  local bin="$1"
+  [[ -n $bin && -x $bin ]] || return 0
+  local out=""
+  out=$("$bin" --version 2>/dev/null || true)
+  out="${out%%$'\n'*}"
+  if [[ $out =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    printf '%s.%s.%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+  fi
+}
+
+detect_prana_minor_version() {
+  local bin="$1"
+  local ver=""
+  ver=$(detect_prana_version "$bin")
+  if [[ $ver =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[2]}"
+  fi
+}
+
+prana_version_ge_03() {
+  local ver="$1"
+  [[ $ver =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+  local major=$((10#${BASH_REMATCH[1]}))
+  local minor=$((10#${BASH_REMATCH[2]}))
+  (( major > 0 || (major == 0 && minor >= 3) ))
+}
+
+prana_version_lt_03() {
+  local ver="$1"
+  [[ $ver =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+  local major=$((10#${BASH_REMATCH[1]}))
+  local minor=$((10#${BASH_REMATCH[2]}))
+  (( major == 0 && minor < 3 ))
 }
 
 while (( $# > 0 )); do
@@ -37,11 +130,13 @@ while (( $# > 0 )); do
     --v3-bin)
       [[ $# -ge 2 ]] || { echo "error: --v3-bin requires an argument" >&2; exit 2; }
       V3_BIN="$2"
+      V3_BIN_EXPLICIT=1
       shift 2
       ;;
     --v2-bin)
       [[ $# -ge 2 ]] || { echo "error: --v2-bin requires an argument" >&2; exit 2; }
       V2_BIN="$2"
+      V2_BIN_EXPLICIT=1
       shift 2
       ;;
     --skip-live)
@@ -60,13 +155,6 @@ while (( $# > 0 )); do
   esac
 done
 
-if [[ -z $OUT_DIR ]]; then
-  OUT_DIR=$(mktemp -d /tmp/prana-headless-layout.XXXXXX)
-else
-  mkdir -p "$OUT_DIR"
-fi
-OUT_DIR=$(cd -- "$OUT_DIR" && pwd -P)
-
 for cmd in quickshell hyprctl jq; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required command not found: $cmd" >&2
@@ -74,23 +162,37 @@ for cmd in quickshell hyprctl jq; do
   fi
 done
 
-if [[ ! -d "$OMARCHY_PATH/shell/Ui" || ! -d "$OMARCHY_PATH/shell/Commons" ]]; then
-  echo "error: OMARCHY_PATH does not look like an Omarchy checkout: $OMARCHY_PATH" >&2
-  exit 1
-fi
+discover_omarchy_path
 
 # Re-exec inside a single private nested Hyprland session so all cases share
 # one compositor lifecycle and never appear on the live desktop.
-if [[ ${OMARCHY_TEST_HEADLESS_ACTIVE:-0} != "1" ]]; then
+if [[ ${OMARCHY_TEST_HEADLESS_ACTIVE:-0} != "1" && ${PRANA_HEADLESS_REEXEC:-0} != "1" && ${OMARCHY_TEST_USE_LIVE_COMPOSITOR:-0} != "1" ]]; then
   headless_runner="$OMARCHY_PATH/test/headless"
   if [[ ! -x $headless_runner ]]; then
     echo "error: headless runner not executable: $headless_runner" >&2
     exit 1
   fi
-  reexec_args=(--out-dir "$OUT_DIR" --v3-bin "$V3_BIN" --v2-bin "$V2_BIN")
+  reexec_args=()
+  [[ -n $OUT_DIR ]] && reexec_args+=(--out-dir "$OUT_DIR")
+  (( V3_BIN_EXPLICIT == 1 )) && reexec_args+=(--v3-bin "$V3_BIN")
+  (( V2_BIN_EXPLICIT == 1 )) && reexec_args+=(--v2-bin "$V2_BIN")
   (( SKIP_LIVE == 1 )) && reexec_args+=(--skip-live)
-  exec "$headless_runner" bash "$0" "${reexec_args[@]}"
+  export OMARCHY_PATH
+  export PRANA_HEADLESS_REEXEC=1
+  exec "$headless_runner" bash "$0" "${reexec_args[@]+"${reexec_args[@]}"}"
 fi
+
+if [[ ${PRANA_HEADLESS_REEXEC:-0} == "1" && ${OMARCHY_TEST_HEADLESS_ACTIVE:-0} != "1" && -z ${WAYLAND_DISPLAY:-} ]]; then
+  echo "error: headless compositor did not start and WAYLAND_DISPLAY is unset; run from an active Wayland/Hyprland session" >&2
+  exit 1
+fi
+
+if [[ -z $OUT_DIR ]]; then
+  OUT_DIR=$(mktemp -d /tmp/prana-headless-layout.XXXXXX)
+else
+  mkdir -p "$OUT_DIR"
+fi
+OUT_DIR=$(cd -- "$OUT_DIR" && pwd -P)
 
 STAGE=$(mktemp -d /tmp/prana-headless-stage.XXXXXX)
 ACTIVE_QS_PID=""
@@ -277,50 +379,132 @@ ShellRoot {
     return 1
   }
 
-  function auditHorizontalOverflow(container) {
+  function auditHorizontalOverflow(col, card) {
     var count = 0
     var samples = []
-    var maxW = container ? container.width : 0
     var tol = 2.0
-    if (!container || maxW <= 0) return { count: 0, samples: [] }
+    var visited = []
 
-    function walk(item, depth) {
-      if (!item || depth > 24) return
-      var kids = item.children
-      if (!kids) return
-      for (var i = 0; i < kids.length; i++) {
-        var child = kids[i]
-        if (!child) continue
-        if (child.visible === false) continue
-        if (typeof child.opacity === "number" && child.opacity <= 0.001) continue
+    function alreadyVisited(item) {
+      for (var i = 0; i < visited.length; i++) {
+        if (visited[i] === item) return true
+      }
+      return false
+    }
 
-        var w = typeof child.width === "number" ? child.width : 0
-        var h = typeof child.height === "number" ? child.height : 0
-        if (w > 0 && h > 0) {
-          var p0 = child.mapToItem(container, 0, 0)
-          var p1 = child.mapToItem(container, w, 0)
-          var left = Math.min(p0.x, p1.x)
-          var right = Math.max(p0.x, p1.x)
-          if (left < -tol || right > maxW + tol) {
-            count += 1
-            if (samples.length < 8) {
-              samples.push({
-                type: String(child),
-                text: (typeof child.text === "string" && child.text.length > 0) ? child.text.slice(0, 64) : "",
-                left: Math.round(left * 10) / 10,
-                right: Math.round(right * 10) / 10,
-                width: Math.round(w * 10) / 10,
-                height: Math.round(h * 10) / 10,
-                containerWidth: Math.round(maxW * 10) / 10
-              })
-            }
-          }
+    function recordSample(child, reason, container, maxW, left, right, w, h) {
+      count += 1
+      if (samples.length < 8) {
+        var sample = {
+          reason: reason,
+          scope: container === col ? "panelColumn" : "card",
+          type: String(child),
+          text: (typeof child.text === "string" && child.text.length > 0) ? child.text.slice(0, 64) : "",
+          left: Math.round(left * 10) / 10,
+          right: Math.round(right * 10) / 10,
+          width: Math.round(w * 10) / 10,
+          height: Math.round(h * 10) / 10,
+          containerWidth: Math.round(maxW * 10) / 10
         }
-        walk(child, depth + 1)
+        if (typeof child.contentWidth === "number") {
+          sample.contentWidth = Math.round(child.contentWidth * 10) / 10
+        }
+        if (typeof child.paintedWidth === "number") {
+          sample.paintedWidth = Math.round(child.paintedWidth * 10) / 10
+        }
+        samples.push(sample)
       }
     }
 
-    walk(container, 0)
+    function auditContainer(container) {
+      var maxW = container ? container.width : 0
+      if (!container || maxW <= 0) return
+
+      function inspectItem(child, depth) {
+        if (!child || depth > 32) return
+        if (alreadyVisited(child)) return
+        visited.push(child)
+
+        if (child.visible === false) return
+        if (typeof child.opacity === "number" && child.opacity <= 0.001) return
+
+        var w = typeof child.width === "number" ? child.width : 0
+        var h = typeof child.height === "number" ? child.height : 0
+        if (child.clip === true && (w <= 0 || h <= 0)) return
+
+        var left = 0
+        var right = 0
+        var boxOverflow = false
+        if (w > 0 && h > 0 && typeof child.mapToItem === "function") {
+          var p0 = child.mapToItem(container, 0, 0)
+          var p1 = child.mapToItem(container, w, 0)
+          left = Math.min(p0.x, p1.x)
+          right = Math.max(p0.x, p1.x)
+          if (left < -tol || right > maxW + tol) {
+            boxOverflow = true
+            recordSample(child, "box", container, maxW, left, right, w, h)
+          }
+        }
+
+        // Check visible Text paint overflow (contentWidth / paintedWidth exceeding item or container width).
+        var isTextItem = typeof child.contentWidth === "number"
+          && typeof child.text === "string"
+          && typeof child.elide === "number"
+        if (isTextItem && !boxOverflow) {
+          var cw = child.contentWidth
+          var hasPw = typeof child.paintedWidth === "number"
+          var pw = hasPw ? child.paintedWidth : -1
+          var unclipped = child.clip !== true
+          var unelided = child.elide === Text.ElideNone
+          var unwrapped = typeof child.wrapMode !== "number" || child.wrapMode === Text.NoWrap
+
+          if (w > 0 && unclipped && unelided && (cw > w + tol || (hasPw && pw > w + tol))) {
+            recordSample(child, "text-paint", container, maxW, left, right, w, h)
+          } else if (unclipped && unelided && unwrapped && (cw > maxW + tol || (hasPw && pw > maxW + tol))) {
+            recordSample(child, "text-content-width", container, maxW, left, right, w, h)
+          }
+        }
+
+        walkChildren(child, depth + 1)
+      }
+
+      function walkChildren(item, depth) {
+        if (!item || depth > 32) return
+        var kids = item.children
+        if (kids && typeof kids.length === "number") {
+          for (var i = 0; i < kids.length; i++) {
+            inspectItem(kids[i], depth)
+          }
+        }
+        // Walk contentItem (Flickable / ScrollView / Control) if not already visited.
+        var ci = item.contentItem
+        if (ci && ci !== item && typeof ci.mapToItem === "function") {
+          inspectItem(ci, depth)
+        }
+      }
+
+      if (!alreadyVisited(container)) {
+        visited.push(container)
+      }
+      walkChildren(container, 0)
+    }
+
+    // Audit panelColumn tightly against its own width first, then audit all
+    // non-column children inside card (hero/borders/popups/overlays) against card.width.
+    if (col) auditContainer(col)
+    if (card && card !== col) {
+      if (col && col.visible !== false && card.width > 0 && col.width > 0 && col.height > 0 && typeof col.mapToItem === "function") {
+        var cp0 = col.mapToItem(card, 0, 0)
+        var cp1 = col.mapToItem(card, col.width, 0)
+        var cLeft = Math.min(cp0.x, cp1.x)
+        var cRight = Math.max(cp0.x, cp1.x)
+        if (cLeft < -tol || cRight > card.width + tol) {
+          recordSample(col, "box", card, card.width, cLeft, cRight, col.width, col.height)
+        }
+      }
+      auditContainer(card)
+    }
+
     return { count: count, samples: samples }
   }
 
@@ -329,7 +513,7 @@ ShellRoot {
     var col = panelWidget.panelColumn
     var card = findCardItem()
     var svc = liveServiceLoader.item
-    var overflow = auditHorizontalOverflow(col)
+    var overflow = auditHorizontalOverflow(col, card)
     var flickH = flick ? flick.height : 0
     var flickContentH = flick ? flick.contentHeight : 0
     var scrollable = flickContentH > flickH + 1
@@ -772,26 +956,70 @@ if (( SKIP_LIVE == 1 )); then
   printf 'SKIP  %-20s (--skip-live specified)\n' "live-v03-2x"
   printf 'SKIP  %-20s (--skip-live specified)\n' "live-v02-2x"
 else
-  if [[ -x $V3_BIN ]]; then
-    run_case "live-v03-2x" 2 "$LANG_EN_FILE" "" 0 "$V3_BIN" \
-      "$OUT_DIR/live-v03-2x.png" ""
-    verify_case "live-v03-2x" \
-      '.hasData == true and .hasError == false and .supportsV3 == true and .audioV3Supported == true and .displaySupported == true and .flickWidth > 300 and .flickHeight > 100 and .overflowXCount == 0' \
-      "always" "never"
-  else
-    SKIP_COUNT=$((SKIP_COUNT + 1))
-    printf 'SKIP  %-20s (v3 binary not executable: %s)\n' "live-v03-2x" "$V3_BIN"
+  path_prana=$(command -v prana 2>/dev/null || true)
+  path_prana_ver=""
+  if [[ -n $path_prana && -x $path_prana ]]; then
+    path_prana_ver=$(detect_prana_version "$path_prana")
   fi
 
-  if [[ -x $V2_BIN ]]; then
-    run_case "live-v02-2x" 2 "$LANG_EN_FILE" "" 0 "$V2_BIN" \
-      "$OUT_DIR/live-v02-2x.png" ""
-    verify_case "live-v02-2x" \
-      '.hasData == true and .hasError == false and .supportsV3 == false and .fixSupported == false and .audioV3Supported == false and .displaySupported == false and .flickWidth > 300 and .flickHeight > 100 and .overflowXCount == 0' \
-      "always" "never"
+  if [[ -z $V3_BIN ]]; then
+    if [[ -n $path_prana && -x $path_prana ]] && prana_version_ge_03 "$path_prana_ver"; then
+      V3_BIN="$path_prana"
+    fi
   else
+    V3_BIN=$(resolve_bin_path "$V3_BIN")
+  fi
+
+  if [[ -z $V2_BIN ]]; then
+    if [[ -n $path_prana && -x $path_prana && $path_prana_ver == 0.* && $(detect_prana_minor_version "$path_prana") == "2" ]]; then
+      V2_BIN="$path_prana"
+    fi
+  else
+    V2_BIN=$(resolve_bin_path "$V2_BIN")
+  fi
+
+  if [[ -z $V3_BIN ]]; then
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    if [[ -n $path_prana ]]; then
+      printf 'SKIP  %-20s (no v0.3.0+ binary found; PATH prana is %s; pass --v3-bin PATH or PRANA_V3_BIN to enable)\n' "live-v03-2x" "${path_prana_ver:-unknown}"
+    else
+      printf 'SKIP  %-20s (no v0.3.0+ binary found; pass --v3-bin PATH or PRANA_V3_BIN to enable)\n' "live-v03-2x"
+    fi
+  elif [[ ! -x $V3_BIN ]]; then
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    printf 'SKIP  %-20s (v3 binary not executable: %s)\n' "live-v03-2x" "$V3_BIN"
+  else
+    v3_ver=$(detect_prana_version "$V3_BIN")
+    if prana_version_ge_03 "$v3_ver"; then
+      run_case "live-v03-2x" 2 "$LANG_EN_FILE" "" 0 "$V3_BIN" \
+        "$OUT_DIR/live-v03-2x.png" ""
+      verify_case "live-v03-2x" \
+        '.hasData == true and .hasError == false and .supportsV3 == true and .audioV3Supported == true and .displaySupported == true and .flickWidth > 300 and .flickHeight > 100 and .overflowXCount == 0' \
+        "always" "never"
+    else
+      SKIP_COUNT=$((SKIP_COUNT + 1))
+      printf 'SKIP  %-20s (v3 binary %s reported version %s; requires >= 0.3.0)\n' "live-v03-2x" "$V3_BIN" "${v3_ver:-unknown}"
+    fi
+  fi
+
+  if [[ -z $V2_BIN ]]; then
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    printf 'SKIP  %-20s (no v0.2.x binary found; pass --v2-bin PATH or PRANA_V2_BIN to enable)\n' "live-v02-2x"
+  elif [[ ! -x $V2_BIN ]]; then
     SKIP_COUNT=$((SKIP_COUNT + 1))
     printf 'SKIP  %-20s (v2 binary not executable: %s)\n' "live-v02-2x" "$V2_BIN"
+  else
+    v2_ver=$(detect_prana_version "$V2_BIN")
+    if prana_version_lt_03 "$v2_ver"; then
+      run_case "live-v02-2x" 2 "$LANG_EN_FILE" "" 0 "$V2_BIN" \
+        "$OUT_DIR/live-v02-2x.png" ""
+      verify_case "live-v02-2x" \
+        '.hasData == true and .hasError == false and .supportsV3 == false and .fixSupported == false and .audioV3Supported == false and .displaySupported == false and .flickWidth > 300 and .flickHeight > 100 and .overflowXCount == 0' \
+        "always" "never"
+    else
+      SKIP_COUNT=$((SKIP_COUNT + 1))
+      printf 'SKIP  %-20s (v2 binary %s reported version %s; requires < 0.3.0)\n' "live-v02-2x" "$V2_BIN" "${v2_ver:-unknown}"
+    fi
   fi
 fi
 
