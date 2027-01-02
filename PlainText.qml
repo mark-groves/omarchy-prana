@@ -11,5 +11,6 @@ Text {
   color: Commons.Color.popups.text
   font.family: Style.font.family
   font.pixelSize: Style.font.body
+  horizontalAlignment: Qt.AlignLeading
   elide: wrapMode === Text.NoWrap ? Text.ElideRight : Text.ElideNone
 }
