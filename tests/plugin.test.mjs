@@ -47,6 +47,10 @@ const KNOWN_I18N_NAMESPACES = [
   "knob",
   "preset",
   "audio",
+  "confirm",
+  "display",
+  "diag",
+  "footer",
   "osd",
   "metric",
   "error"
@@ -201,6 +205,41 @@ function extractCalls(source, callRegex) {
     }
   }
   return calls
+}
+
+// Splits a balanced argument string on top-level commas (respecting strings,
+// parentheses, brackets, and braces).
+function splitTopLevelArgs(argString) {
+  const args = []
+  let start = 0
+  let paren = 0
+  let bracket = 0
+  let brace = 0
+  let inString = null
+  let escaped = false
+  for (let i = 0; i < argString.length; i++) {
+    const ch = argString[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === "\\") escaped = true
+      else if (ch === inString) inString = null
+      continue
+    }
+    if (ch === '"' || ch === "'") inString = ch
+    else if (ch === "(") paren += 1
+    else if (ch === ")") paren = Math.max(0, paren - 1)
+    else if (ch === "[") bracket += 1
+    else if (ch === "]") bracket = Math.max(0, bracket - 1)
+    else if (ch === "{") brace += 1
+    else if (ch === "}") brace = Math.max(0, brace - 1)
+    else if (ch === "," && paren === 0 && bracket === 0 && brace === 0) {
+      args.push(argString.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  const tail = argString.slice(start).trim()
+  if (tail.length > 0) args.push(tail)
+  return args
 }
 
 // Extracts non-declaration QML property bindings (single-line or multi-line).
@@ -571,9 +610,182 @@ test("QML files satisfy Qt 6.12 Commons.Color qualification, Style.duration moti
       false,
       `physical AlignLeft/AlignRight in ${file.rel}; use AlignLeading/AlignTrailing for RTL`
     )
+
+    // Zero Text.AlignLeading / Text.AlignTrailing (Qt 6.12 requires Qt.AlignLeading / Qt.AlignTrailing).
+    assert.equal(
+      /\bText\.Align(?:Leading|Trailing)\b/.test(noCommentsOrStrings),
+      false,
+      `Text.AlignLeading/AlignTrailing in ${file.rel}; use Qt.AlignLeading/Qt.AlignTrailing for Qt 6.12`
+    )
   }
 
   assert.ok(animationDurationCount > 0, "expected at least one Style.duration(...) animation binding")
+})
+
+test("Phase 3 QML components, ConfirmDialog gating, Util.notify sanitization, Tier-1 fix safety, and Service API", () => {
+  const qmlFiles = getAllQmlFiles()
+  const byRel = new Map(qmlFiles.map((f) => [f.rel, f]))
+
+  // 1. Every Util.notify(...) call across all QML files must sanitize dynamic arguments
+  //    through Model.sanitizePlainText(...).
+  let notifyCallCount = 0
+  for (const file of qmlFiles) {
+    const notifyCalls = extractCalls(file.content, /\bUtil\.notify\s*\(/g)
+    for (const call of notifyCalls) {
+      notifyCallCount += 1
+      const args = splitTopLevelArgs(call.args)
+      assert.ok(args.length >= 2, `Util.notify() in ${file.rel} must pass title and body`)
+      for (const arg of args) {
+        const isPlainLiteral = /^(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/.test(arg)
+        if (!isPlainLiteral) {
+          assert.match(
+            arg,
+            /\bModel\.sanitizePlainText\(/,
+            `unsanitized dynamic Util.notify() argument in ${file.rel}: ${arg}`
+          )
+        }
+      }
+      // Title & body (first two arguments) should explicitly sanitize any text passed in.
+      assert.match(
+        call.args,
+        /\bModel\.sanitizePlainText\(/,
+        `Util.notify() in ${file.rel} must route text through Model.sanitizePlainText(...)`
+      )
+    }
+  }
+  assert.ok(notifyCallCount > 0, "expected at least one Util.notify(...) call across QML files")
+
+  // 2. All four Phase 3 components must exist and must NOT use bare Array.isArray(
+  //    (Qt 6 QVariantList compatibility).
+  const phase3Components = [
+    "components/DiagnosticsSection.qml",
+    "components/AudioSection.qml",
+    "components/DisplaySection.qml",
+    "components/ActionFooter.qml"
+  ]
+  for (const rel of phase3Components) {
+    const comp = byRel.get(rel)
+    assert.ok(comp, `missing Phase 3 component ${rel}`)
+    const noCommentsOrStrings = stripCommentsAndStrings(comp.content)
+    assert.equal(
+      /\bArray\.isArray\s*\(/.test(noCommentsOrStrings),
+      false,
+      `${rel} must not use bare Array.isArray( (incompatible with Qt 6 QVariantList)`
+    )
+  }
+
+  // 3. Panel.qml must include ConfirmDialog and block PanelKeyCatcher via `blocked:`
+  //    when confirming PipeWire-restarting speaker switches.
+  const panelFile = byRel.get("Panel.qml")
+  assert.ok(panelFile, "Panel.qml must exist")
+  const keyCatcherBlocks = extractBlocks(panelFile.content, "PanelKeyCatcher")
+  assert.ok(keyCatcherBlocks.length > 0, "Panel.qml must declare PanelKeyCatcher")
+  assert.match(
+    keyCatcherBlocks[0],
+    /\bblocked\s*:\s*panelRoot\.confirmAudioRestartOpen\b/,
+    "PanelKeyCatcher must bind blocked: panelRoot.confirmAudioRestartOpen"
+  )
+  const confirmBlocks = extractBlocks(panelFile.content, "ConfirmDialog")
+  assert.ok(confirmBlocks.length > 0, "Panel.qml must include ConfirmDialog for PipeWire restart confirmation")
+  assert.match(
+    confirmBlocks[0],
+    /\bopened\s*:\s*panelRoot\.confirmAudioRestartOpen\b/,
+    "ConfirmDialog must bind opened: panelRoot.confirmAudioRestartOpen"
+  )
+  assert.match(
+    confirmBlocks[0],
+    /\bapplyAudioMode\s*\(/,
+    "ConfirmDialog must invoke applyAudioMode on confirmation"
+  )
+
+  // 4. DiagnosticsSection.qml must restrict safeFixRequested strictly to autonomous_safe
+  //    (canApplySafe === true) and never execute human_gated items.
+  const diagFile = byRel.get("components/DiagnosticsSection.qml")
+  const diagCode = stripComments(diagFile.content)
+  assert.match(
+    diagCode,
+    /\bisSafeFix\s*:\s*remTier\s*===\s*["']autonomous_safe["'][\s\S]*?canApplySafe\s*===\s*true/,
+    "DiagnosticsSection.qml must require autonomous_safe && canApplySafe === true for isSafeFix"
+  )
+  const safeFixCalls = extractCalls(diagFile.content, /\bsafeFixRequested\s*\(/g)
+    .filter((call) => !/\bsignal\s+$/.test(call.preceding))
+  assert.equal(safeFixCalls.length, 1, "DiagnosticsSection.qml should emit safeFixRequested from exactly one guarded site")
+  assert.match(
+    safeFixCalls[0].preceding,
+    /\bif\s*\(\s*remItem\.isSafeFix\b/,
+    "safeFixRequested emission must be guarded by remItem.isSafeFix"
+  )
+  // Verify human_gated card is strictly non-clickable (no onClicked or safeFixRequested).
+  const gatedIdx = diagCode.indexOf("id: gatedCard")
+  assert.ok(gatedIdx !== -1, "DiagnosticsSection.qml must render a dedicated gatedCard for human_gated items")
+  const observeIdx = diagCode.indexOf("id: observeCol", gatedIdx)
+  assert.ok(observeIdx > gatedIdx)
+  const gatedSlice = diagCode.slice(gatedIdx, observeIdx)
+  assert.equal(/\bonClicked\s*:/.test(gatedSlice), false, "human_gated card must never attach onClicked")
+  assert.equal(/\bsafeFixRequested\s*\(/.test(gatedSlice), false, "human_gated card must never emit safeFixRequested")
+  assert.match(gatedSlice, /\bacceptedButtons\s*:\s*Qt\.NoButton\b/, "human_gated hover overlay must disable click buttons")
+  // Verify stable expansion keys and keyboard Safe Fix helper in DiagnosticsSection.qml.
+  assert.match(diagCode, /["']id:["']\s*\+\s*cid/, "DiagnosticsSection.qml must use stable id: keys for chains")
+  assert.match(diagCode, /["']id:["']\s*\+\s*fid/, "DiagnosticsSection.qml must use stable id: keys for findings")
+  assert.match(diagCode, /\bfunction\s+firstSafeFixIdAt\s*\(/, "DiagnosticsSection.qml must expose firstSafeFixIdAt")
+
+  // Verify DisplaySection.qml does not show VRR pill on non-VRR monitors.
+  const dispFile = byRel.get("components/DisplaySection.qml")
+  const dispCode = stripComments(dispFile.content)
+  assert.match(
+    dispCode,
+    /\bshowVrrPill\s*:\s*!!\(\s*primary\s*&&\s*\(\s*primary\.vrrSupported\s*===\s*true\s*\|\|\s*primary\.vrrActive\s*===\s*true\s*\)\s*\)/,
+    "DisplaySection.qml must gate showVrrPill on vrrSupported || vrrActive"
+  )
+
+  // Verify ConfirmDialog blocks wheel scrolling in Panel.qml and Phase 3 components receive moveGate.
+  const panelCode = stripComments(panelFile.content)
+  assert.match(
+    panelCode,
+    /\benabled\s*:\s*!panelRoot\.confirmAudioRestartOpen\b/,
+    "Panel.qml must disable WheelScroll while ConfirmDialog is open"
+  )
+  for (const rel of phase3Components) {
+    const compCode = stripComments(byRel.get(rel).content)
+    assert.match(compCode, /\bproperty\s+var\s+moveGate\s*:/, `${rel} must accept moveGate`)
+  }
+
+  // 5. Service.qml must expose all Phase 3 action methods, pipe wl-copy over stdin,
+  //    track explainSupported/activeDisplayMode, and contain zero shell -c invocations.
+  const serviceFile = byRel.get("Service.qml")
+  assert.ok(serviceFile, "Service.qml must exist")
+  const serviceCode = stripComments(serviceFile.content)
+  const requiredPhase3Methods = [
+    "applySafeFix",
+    "setBluetoothCodec",
+    "rescueStuckBluetooth",
+    "switchDisplayMode",
+    "captureBundle",
+    "copyPassport",
+    "launchLiveCockpit",
+    "launchQuickTool"
+  ]
+  for (const methodName of requiredPhase3Methods) {
+    assert.match(
+      serviceCode,
+      new RegExp(`\\bfunction\\s+${methodName}\\s*\\(`),
+      `Service.qml missing Phase 3 method '${methodName}'`
+    )
+  }
+  assert.match(serviceCode, /\bid\s*:\s*clipProc\b/, "Service.qml must pipe wl-copy via dedicated clipProc Process")
+  assert.match(serviceCode, /\bstdinEnabled\b/, "Service.qml clipProc must write passport text over stdin")
+  assert.equal(
+    /wl-copy["']\s*,\s*["']--["']/.test(serviceCode),
+    false,
+    "Service.qml must not pass passport text as wl-copy argv (use stdin to avoid E2BIG and /proc/cmdline exposure)"
+  )
+  assert.match(serviceCode, /\bproperty\s+bool\s+explainSupported\s*:/, "Service.qml must track explainSupported")
+  assert.match(serviceCode, /\bproperty\s+string\s+activeDisplayMode\s*:/, "Service.qml must track activeDisplayMode")
+  assert.equal(
+    /["'](?:\/(?:usr\/)?bin\/)?(?:ba)?sh["']\s*,\s*["']-c["']|\b(?:ba)?sh\s+-c\b/.test(serviceCode),
+    false,
+    "Service.qml must never invoke shell -c"
+  )
 })
 
 test("Service.qml and Panel.qml uphold multi-kind IPC, process safety, and KeyboardPanel architecture", () => {
@@ -643,7 +855,7 @@ test("Service.qml and Panel.qml uphold multi-kind IPC, process safety, and Keybo
       `Service.qml Process block #${i + 1} must guard async callbacks with activeRunId`
     )
   }
-  for (const wd of ["statusWatchdogTimer", "doctorWatchdogTimer", "ctlWatchdogTimer", "audioWatchdogTimer", "gpuWatchdogTimer", "profileListWatchdogTimer", "mutationWatchdogTimer", "readOnlyWatchdogTimer"]) {
+  for (const wd of ["statusWatchdogTimer", "doctorWatchdogTimer", "ctlWatchdogTimer", "audioWatchdogTimer", "gpuWatchdogTimer", "profileListWatchdogTimer", "mutationWatchdogTimer", "readOnlyWatchdogTimer", "textCmdWatchdogTimer", "clipWatchdogTimer"]) {
     assert.match(serviceCode, new RegExp(`\\bid\\s*:\\s*${wd}\\b`), `Service.qml missing watchdog ${wd}`)
   }
   assert.match(serviceCode, /\bTimer\s*\{/, "Service.qml must include watchdog Timer(s)")
